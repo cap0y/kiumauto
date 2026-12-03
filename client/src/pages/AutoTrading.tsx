@@ -991,6 +991,10 @@ const AutoTrading = () => {
   const realizedCountedRef = useRef<Set<string>>(new Set())
   // 서버에서 오늘 값을 받기 전에는 집계·저장하지 않는다 (캐시로 DB를 오염 방지)
   const realizedServerReadyRef = useRef(false)
+  // 서버 동기화 직후 1회는 기존 로그만 시드하고 금액에 더하지 않는다
+  const realizedSeedOnlyRef = useRef(false)
+  // 이전에 realizedProfit이 있던 주문 (새로 생긴 체결만 증분)
+  const realizedSeenProfitRef = useRef<Set<string>>(new Set())
   // 기기·브라우저마다 같은 키가 나와야 한다 (time 넣으면 크롬/엣지가 각각 더함)
   const realizedOrderKey = (order: OrderLog) => {
     if (order.orderNumber) return `ord:${String(order.orderNumber).trim()}`
@@ -1001,7 +1005,10 @@ const AutoTrading = () => {
       if (order.type !== 'sell') continue
       if (order.status === '부분체결') continue
       if (!(order.status === '체결' || order.isExecuted === true)) continue
-      realizedCountedRef.current.add(realizedOrderKey(order))
+      if (!order.orderNumber) continue
+      const key = realizedOrderKey(order)
+      realizedCountedRef.current.add(key)
+      realizedSeenProfitRef.current.add(key)
     }
   }
   
@@ -2390,14 +2397,19 @@ const AutoTrading = () => {
           }
         }
 
-        // 서버 금액 + 서버에 이미 집계된 주문키를 기준으로 맞춘다
+        // 서버 금액 + 이미 집계된 주문키. 기존 로그는 다음 effect에서 시드만 한다.
         realizedCountedRef.current.clear()
+        realizedSeenProfitRef.current.clear()
         if (Array.isArray(value?.orders)) {
           for (const k of value.orders) {
-            if (k) realizedCountedRef.current.add(String(k))
+            if (k) {
+              realizedCountedRef.current.add(String(k))
+              realizedSeenProfitRef.current.add(String(k))
+            }
           }
         }
         seedRealizedCountedFromLogs()
+        realizedSeedOnlyRef.current = true
         setTodayTotalRealizedProfit(amount)
         localStorage.setItem('today_realized_profit', String(amount))
         localStorage.setItem('today_realized_profit_date', today)
@@ -2407,6 +2419,7 @@ const AutoTrading = () => {
         if (!cancelled) {
           localStorage.setItem('today_realized_profit', '0')
           localStorage.setItem('today_realized_profit_date', today)
+          realizedSeedOnlyRef.current = true
           realizedServerReadyRef.current = true
         }
       }
@@ -2454,69 +2467,35 @@ const AutoTrading = () => {
     return () => window.clearInterval(id)
   }, [keyInfo, selectedAccount])
 
-  // 매도 체결 → 오늘 실현손익 누적 (서버가 단일 기준, 화면은 서버 응답만 표시)
+  // 로그 스캔으로 실현손익을 더하지 않는다.
+  // (잔고 폴링/로그 복원 때마다 옛 매도 체결이 다시 더해져 매도 없이도 금액이 불어남)
+  // 증분은 WebSocket 체결 처리에서만 recordRealizedProfitOnce()로 반영한다.
   useEffect(() => {
     if (!realizedServerReadyRef.current) return
-    if (!selectedAccount) return
+    seedRealizedCountedFromLogs()
+    realizedSeedOnlyRef.current = false
+  }, [orderLogs, selectedAccount])
 
-    const settled = orderLogs.filter(order =>
-      order.type === 'sell' &&
-      order.status !== '부분체결' &&
-      (order.status === '체결' || order.isExecuted === true) &&
-      (order.unfilledQuantity === undefined || order.unfilledQuantity === 0)
-    )
-    if (settled.length === 0) return
+  /** 매도 체결 1건을 서버 실현손익에 한 번만 반영 */
+  const recordRealizedProfitOnce = (
+    orderNumber: string | undefined,
+    profit: number,
+    profitPercent?: number
+  ) => {
+    if (!orderNumber || !selectedAccount) return
+    if (!realizedServerReadyRef.current) return
+    if (!Number.isFinite(profit)) return
+    const pct = profitPercent
+    if (pct !== undefined && !(Number.isFinite(pct) && pct > -100 && pct < 1000)) return
 
-    let added = 0
-    const newOrderKeys: string[] = []
-    for (const order of settled) {
-      // 주문번호 없는 체결은 기기마다 키가 달라져 중복 가산된다 — 집계하지 않음
-      if (!order.orderNumber) continue
-      const key = realizedOrderKey(order)
-      if (realizedCountedRef.current.has(key)) continue
-
-      const filledQty = order.unfilledQuantity === undefined
-        ? order.quantity
-        : Math.max(0, order.quantity - order.unfilledQuantity)
-      if (filledQty <= 0) continue
-
-      let piece: number | null = null
-      if (order.realizedProfit !== undefined) {
-        const pct = order.realizedProfitPercent
-        const isSane = pct === undefined || (Number.isFinite(pct) && pct > -100 && pct < 1000)
-        if (isSane) {
-          piece = order.realizedProfit
-        } else {
-          console.warn(
-            `[실현손익 무시] ${order.stockName}: 비정상 수익률 ${pct?.toFixed?.(2)}% — 재계산`
-          )
-        }
-      }
-
-      if (piece === null) {
-        const held = holdingStocksRef.current.find(h => h.code === order.stockCode)
-        const logBuy = orderLogs.find(o => o.type === 'buy' && o.stockCode === order.stockCode)
-        const 매수가 = resolveBuyPrice(order.buyPrice, held, logBuy?.price)
-        const 매도가 = resolveExecutedPrice(0, order, held?.currentPrice)
-        if (!isValidTradePrice(매수가) || !isValidTradePrice(매도가)) {
-          console.warn(
-            `[실현손익] ${order.stockName} 가격 미확정으로 건너뜀 ` +
-            `(매수가=${매수가}, 매도가=${매도가})`
-          )
-          continue
-        }
-        piece = (매도가 - 매수가) * filledQty
-      }
-
-      realizedCountedRef.current.add(key)
-      newOrderKeys.push(key)
-      added += piece
-    }
-    if (added === 0 || newOrderKeys.length === 0) return
-
-    // 화면은 서버 응답/폴링으로만 갱신
-    void addRealizedProfitToServer(added, dateKey(), newOrderKeys)
-  }, [orderLogs, holdingStocks, selectedAccount])
+    const key = `ord:${String(orderNumber).trim()}`
+    if (realizedCountedRef.current.has(key) || realizedSeenProfitRef.current.has(key)) return
+    realizedCountedRef.current.add(key)
+    realizedSeenProfitRef.current.add(key)
+    void addRealizedProfitToServer(profit, dateKey(), [key])
+  }
+  const recordRealizedProfitOnceRef = useRef(recordRealizedProfitOnce)
+  recordRealizedProfitOnceRef.current = recordRealizedProfitOnce
 
   const addLog = (message: string, level: LogMessage['level'] = 'info') => {
     const newLog: LogMessage = {
@@ -2977,6 +2956,7 @@ const AutoTrading = () => {
 
                             console.log(`[WebSocket 체결] ${order.stockName} 매도 주문 전량 체결 (체결수량: ${체결수량}주, 주문수량: ${주문수량}주, 누적체결금액: ${executedPrice.toLocaleString()}원, 평균체결가: ${평균체결가.toLocaleString()}원, 매수가: ${매수가.toLocaleString()}원, 실현손익: ${실현손익.toLocaleString()}원, 실현손익률: ${실현손익률.toFixed(2)}%)`)
                             addLog(`[체결 완료] ${order.stockName} ${체결수량}주 매도 체결 (평균가: ${평균체결가.toLocaleString()}원, 실현손익: ${실현손익.toLocaleString()}원, ${실현손익률.toFixed(2)}%)`, 'success')
+                            recordRealizedProfitOnceRef.current(order.orderNumber, 실현손익, 실현손익률)
 
                             // 전량 매도 체결 즉시 보유 목록에서 제거 (잔고 폴링 대기 없이)
                             setHoldingStocks(prev => prev.filter(h => h.code !== order.stockCode))
@@ -3052,8 +3032,9 @@ const AutoTrading = () => {
                               
                               console.log(`[WebSocket 체결] ${order.stockName} 매도 주문 전량 체결 (체결수량: ${총체결수량}주, 주문수량: ${주문수량}주, 실현손익: ${실현손익.toLocaleString()}원)`)
                               addLog(`[체결 완료] ${order.stockName} ${총체결수량}주 매도 체결 (평균가: ${평균체결가.toLocaleString()}원, 실현손익: ${실현손익.toLocaleString()}원, ${실현손익률.toFixed(2)}%)`, 'success')
-
-                              // 누적은 아래 전용 effect가 담당한다 (realizedProfit만 기록)
+                              if (isValidTradePrice(평균체결가) && isValidTradePrice(매수가)) {
+                                recordRealizedProfitOnceRef.current(order.orderNumber, 실현손익, 실현손익률)
+                              }
                               
                               // 매도 체결 완료 후 해당 매수/매도 주문을 orderLogs에서 삭제
                               setTimeout(() => {
