@@ -17,6 +17,7 @@ interface StateStore {
   get(userKey: string, name: string): Promise<any | null>
   set(userKey: string, name: string, value: any): Promise<void>
   remove(userKey: string): Promise<void>
+  removeName(userKey: string, name: string): Promise<void>
   describe(): string
 }
 
@@ -63,6 +64,10 @@ class PostgresStateStore implements StateStore {
 
   async remove(userKey: string): Promise<void> {
     await this.pool.query('DELETE FROM user_state WHERE user_key = $1', [userKey])
+  }
+
+  async removeName(userKey: string, name: string): Promise<void> {
+    await this.pool.query('DELETE FROM user_state WHERE user_key = $1 AND name = $2', [userKey, name])
   }
 
   describe(): string {
@@ -123,6 +128,10 @@ class SqliteStateStore implements StateStore {
 
   async remove(userKey: string): Promise<void> {
     this.db.prepare('DELETE FROM user_state WHERE user_key = ?').run(userKey)
+  }
+
+  async removeName(userKey: string, name: string): Promise<void> {
+    this.db.prepare('DELETE FROM user_state WHERE user_key = ? AND name = ?').run(userKey, name)
   }
 
   describe(): string {
@@ -212,6 +221,11 @@ class UserStateService {
   async remove(userKey: string): Promise<void> {
     await this.initialize()
     return this.requireStore().remove(userKey)
+  }
+
+  async removeName(userKey: string, name: string): Promise<void> {
+    await this.initialize()
+    return this.requireStore().removeName(userKey, name)
   }
 
   /** 사용 중인 저장소 설명 (진단용) */
