@@ -922,7 +922,9 @@ const AutoTrading = () => {
   // 손절 설정 (시장가 자동 매도)
   const [stopLossEnabled, setStopLossEnabled] = useState<boolean>(true) // 손절 기능 활성화
   const [stopLossRate, setStopLossRate] = useState<number>(-2.0) // 손절 기준손실률 (%)
-  const [stopLossExecuting, setStopLossExecuting] = useState<Set<string>>(new Set()) // 손절 실행 중인 종목
+  // 손절 실행 중/쿨다운 (state 쓰면 effect가 재실행되며 주문이 폭주함)
+  const stopLossExecutingRef = useRef<Set<string>>(new Set())
+  const stopLossCooldownRef = useRef<Map<string, number>>(new Map())
   
   // 기타조건
   const [autoStart, setAutoStart] = useState<boolean>(false)
@@ -1509,81 +1511,11 @@ const AutoTrading = () => {
             processedCodes.add(apiHolding.code)
           })
           
-          // 2. 체결된 주문을 기반으로 보유종목 생성 (API에 없는 경우)
-          // orderLogs state를 직접 참조할 수 없으므로, setOrderLogs를 사용하여 최신 값을 가져옴
-          setOrderLogs(prevOrderLogs => {
-            setDetectedStocks(prevDetectedStocks => {
-              // 체결된 매수 주문 필터링
-              const executedBuyOrders = prevOrderLogs.filter(order => 
-                order.type === 'buy' && 
-                (order.status === '체결' || order.status === '부분체결' || order.isExecuted)
-              )
-              
-              // 종목별로 그룹화하여 보유종목 생성
-              const ordersByStock = new Map<string, typeof executedBuyOrders>()
-              executedBuyOrders.forEach(order => {
-                if (!ordersByStock.has(order.stockCode)) {
-                  ordersByStock.set(order.stockCode, [])
-                }
-                ordersByStock.get(order.stockCode)!.push(order)
-              })
-              
-              ordersByStock.forEach((orders, stockCode) => {
-                // 이미 API에서 받은 보유종목에 있으면 스킵
-                if (processedCodes.has(stockCode)) {
-                  console.log(`[보유종목 생성] ${orders[0].stockName} (${stockCode}): API에 이미 존재하여 스킵`)
-                  return
-                }
-                
-                // 체결된 수량 합계 계산
-                let 총체결수량 = 0
-                let 총매입금액 = 0
-                
-                orders.forEach(order => {
-                  const 체결수량 = order.status === '부분체결' && order.unfilledQuantity !== undefined
-                    ? order.quantity - order.unfilledQuantity
-                    : order.quantity
-                  
-                  총체결수량 += 체결수량
-                  총매입금액 += 체결수량 * (order.price || 0)
-                })
-                
-                if (총체결수량 > 0) {
-                  // 평균 매입가 계산
-                  const 평균매입가 = 총매입금액 / 총체결수량
-                  
-                  // 현재가 조회 (실시간 시세 또는 detectedStocks에서)
-                  const detectedStock = prevDetectedStocks.find(s => s.code === stockCode)
-                  const 현재가 = detectedStock?.price || 평균매입가
-                  
-                  // 수익 계산
-                  const 평가손익 = (현재가 - 평균매입가) * 총체결수량
-                  const 수익률 = 평균매입가 > 0 ? ((현재가 - 평균매입가) / 평균매입가) * 100 : 0
-                  
-                  console.log(`[보유종목 생성] ${orders[0].stockName} (${stockCode}): 체결 주문 기반 생성 - 수량: ${총체결수량}주, 평균매입가: ${평균매입가.toLocaleString()}원, 현재가: ${현재가.toLocaleString()}원, 수익률: ${수익률.toFixed(2)}%`)
-                  
-                  mergedHoldingStocks.push({
-                    code: stockCode,
-                    name: orders[0].stockName,
-                    quantity: 총체결수량,
-                    purchasePrice: 평균매입가,
-                    currentPrice: 현재가,
-                    profit: 평가손익,
-                    profitPercent: 수익률,
-                    maxProfitPercent: 수익률 > 0 ? 수익률 : 0,
-                  })
-                  
-                  processedCodes.add(stockCode)
-                }
-              })
-              
-              return prevDetectedStocks // detectedStocks는 변경하지 않음
-            })
-            
-            return prevOrderLogs // orderLogs는 변경하지 않음
-          })
+          // 2. 매수 로그로 API에 없는 종목을 보충하지 않는다.
+          // (매도 완료 종목이 유령으로 남아 손절이 무한 반복되던 원인)
+          // 부분체결 직후 지연은 위의 partiallyExecutedOrders(최근 주문)로만 처리한다.
           
-          console.log(`[보유종목 병합] 완료 - API: ${newHoldingStocks.length}개, 체결 주문 기반: ${mergedHoldingStocks.length - newHoldingStocks.length}개, 최종: ${mergedHoldingStocks.length}개`)
+          console.log(`[보유종목 병합] 완료 - API 잔고 기준: ${mergedHoldingStocks.length}개`)
           
           // 병합된 보유종목의 현재가를 체결된 주문에 동기화
           setOrderLogs(prevOrderLogs => {
@@ -3324,106 +3256,177 @@ const AutoTrading = () => {
     })
   }, [holdingStocks]) // 보유종목이 업데이트될 때마다 실행
 
-  // 손절 모니터링: 시세 갱신 시 즉시 검사 (30초 루프만 쓰면 -3% 통과 후 -6%쯤에야 매도됨)
-  // 단계별 익절이 켜져 있어도 '기타 매도 기준손실률' hardStop은 실시간 적용한다.
+  // 손절 모니터링: 계좌 잔고(kt00018)에 실제로 있는 종목만 대상
+  // holdingStocks 유령 종목으로 손절이 무한 반복되던 문제를 막는다.
   useEffect(() => {
     if (!isRunning) return
-    if (holdingStocks.length === 0) return
     if (!isConnected || !connected || !selectedAccount) return
+    if ((balanceData as any)?.error) return
+
+    const rows: any[] | null = Array.isArray(balanceData)
+      ? balanceData
+      : Array.isArray((balanceData as any)?.stocks)
+        ? (balanceData as any).stocks
+        : null
+    if (!rows) return
+
+    const liveHoldings = rows
+      .map((b: any) => {
+        const code = String(b.code ?? b.stockCode ?? b.종목코드 ?? '').trim()
+        const live = holdingStocksRef.current.find(h => h.code === code)
+        return {
+          code,
+          name: String(b.name ?? b.stockName ?? b.종목명 ?? live?.name ?? code).trim(),
+          quantity: Math.floor(Number(b.quantity ?? b.보유수량 ?? 0)),
+          sellableQuantity: Number(b.sellableQuantity ?? b.quantity ?? b.보유수량 ?? 0),
+          purchasePrice: Number(b.purchasePrice ?? b.매입가 ?? live?.purchasePrice ?? 0),
+          purchaseAmount: Number(b.purchaseAmount ?? b.매입금액 ?? 0),
+          currentPrice: Number(live?.currentPrice ?? b.currentPrice ?? b.현재가 ?? 0),
+          profitPercent: Number(
+            Number.isFinite(live?.profitPercent)
+              ? live!.profitPercent
+              : (b.profitPercent ?? b.수익률 ?? 0)
+          ),
+        }
+      })
+      .filter((b: any) => /^\d{6}$/.test(b.code) && b.quantity > 0)
+
+    // 잔고에 없는 유령 holdingStocks 즉시 제거
+    const liveCodes = new Set(liveHoldings.map((b: any) => b.code))
+    setHoldingStocks(prev => {
+      const next = prev.filter(h => liveCodes.has(h.code) && h.quantity > 0)
+      return next.length === prev.length ? prev : next
+    })
 
     const stepEnabled = stepProfit.사용
-    // 기타 매도(-3) vs 단계별 손절(-10) → 더 타이트한 쪽
     let threshold = stepEnabled
       ? Math.max(lossLimit, stepProfit.손절)
       : lossLimit
-    // 단계별 미사용 + 손절 체크 ON이면 stopLossRate도 반영
     if (!stepEnabled && stopLossEnabled && stopLossRate < 0) {
       threshold = threshold < 0 ? Math.max(threshold, stopLossRate) : stopLossRate
     }
     if (!(threshold < 0)) return
 
-    holdingStocks.forEach(stock => {
-      if (!(stock.quantity > 0)) return
-      if (stopLossExecuting.has(stock.code)) return
+    const now = Date.now()
+    liveHoldings.forEach((stock: any) => {
+      const stockCode = stock.code
+      if (stopLossExecutingRef.current.has(stockCode)) return
       if (stock.profitPercent > threshold) return
 
-      console.log(`[손절 감지] ${stock.name} (${stock.code}): 현재 수익률 ${stock.profitPercent.toFixed(2)}% <= 기준 ${threshold}%`)
-      setStopLossExecuting(prev => new Set(prev).add(stock.code))
+      const coolUntil = stopLossCooldownRef.current.get(stockCode) || 0
+      if (now < coolUntil) return
+
+      const pendingSell = orderLogsRef.current.some(
+        o => o.stockCode === stockCode && o.type === 'sell' && isPendingSellStatus(o.status)
+      )
+      if (pendingSell) return
+
+      if (stock.sellableQuantity !== undefined && stock.sellableQuantity <= 0) return
+
+      stopLossExecutingRef.current.add(stockCode)
+
+      const clearExecuting = () => {
+        stopLossExecutingRef.current.delete(stockCode)
+      }
 
       const executeSellOrder = async () => {
         try {
-          addLog(`[손절 실행] ${stock.name} ${stock.quantity}주 시장가 매도 (현재 수익률: ${stock.profitPercent.toFixed(2)}% ≤ ${threshold}%)`, 'warning')
+          const accountNo = selectedAccount.split('-')[0]
+          const accountProductCode = selectedAccount.split('-')[1] || '01'
+
+          // 주문 직전 잔고 재확인
+          const balance = await kiwoomApi.getBalance(accountNo, accountProductCode)
+          const liveRows = normalizeBalanceRows(balance)
+          const live = liveRows.find((b: any) => String(b.code ?? b.stockCode ?? b.종목코드).trim() === stockCode)
+          const heldQty = Math.floor(Number(live?.quantity ?? live?.보유수량 ?? 0))
+          if (heldQty <= 0) {
+            addLog(`[손절 건너뜀] ${stock.name}: 현재 보유 종목에 없습니다`, 'warning')
+            setHoldingStocks(prev => prev.filter(h => h.code !== stockCode))
+            stopLossCooldownRef.current.set(stockCode, Date.now() + 120000)
+            clearExecuting()
+            return
+          }
+
+          const pendingQty = orderLogsRef.current
+            .filter(o => o.stockCode === stockCode && o.type === 'sell' && isPendingSellStatus(o.status))
+            .reduce((sum, o) => sum + (o.quantity || 0), 0)
+          const sellable = calcSellableQuantity(heldQty, pendingQty, live?.sellableQuantity)
+          if (sellable <= 0) {
+            addLog(`[손절 건너뜀] ${stock.name}: 매도가능수량이 없습니다`, 'warning')
+            stopLossCooldownRef.current.set(stockCode, Date.now() + 60000)
+            clearExecuting()
+            return
+          }
+
+          const sellQty = Math.min(heldQty, sellable)
+          const liveBuyPrice = resolveBuyPrice(
+            Number(live?.purchasePrice ?? live?.매입가 ?? 0),
+            {
+              purchasePrice: Number(live?.purchasePrice ?? live?.매입가 ?? 0),
+              purchaseAmount: Number(live?.purchaseAmount ?? live?.매입금액 ?? 0),
+              quantity: heldQty,
+            },
+            stock.purchasePrice
+          )
+
+          addLog(
+            `[손절 실행] ${stock.name} ${sellQty}주 시장가 매도 (현재 수익률: ${stock.profitPercent.toFixed(2)}% ≤ ${threshold}%)`,
+            'warning'
+          )
 
           const sellResult = await kiwoomApi.placeOrder({
-            accountNo: selectedAccount.split('-')[0],
-            accountProductCode: selectedAccount.split('-')[1] || '01',
+            accountNo,
+            accountProductCode,
             order_type: 'sell',
-            code: stock.code,
-            quantity: stock.quantity,
+            code: stockCode,
+            quantity: sellQty,
             price: 0,
             order_option: '03',
           })
 
           if (sellResult && (sellResult.success || sellResult.orderNumber)) {
-            addLog(`[손절 완료] ${stock.name} ${stock.quantity}주 시장가 매도 주문 완료`, 'success')
-
-            const newOrder: OrderLog = {
+            addLog(`[손절 완료] ${stock.name} ${sellQty}주 시장가 매도 주문 완료`, 'success')
+            setOrderLogs(prev => [{
               id: Date.now(),
               date: new Date().toLocaleDateString('ko-KR'),
               time: new Date().toLocaleTimeString('ko-KR'),
-              type: 'sell',
+              type: 'sell' as const,
               stockName: stock.name,
-              stockCode: stock.code,
-              quantity: stock.quantity,
+              stockCode,
+              quantity: sellQty,
               price: stock.currentPrice,
               status: '접수',
               orderNumber: sellResult.orderNumber || sellResult.order_number,
               isExecuted: false,
               orderTimestamp: Date.now(),
-              buyPrice: resolveBuyPrice(stock.purchasePrice, stock),
+              isMarketOrder: true,
+              buyPrice: liveBuyPrice,
               currentPrice: stock.currentPrice,
-            }
-            setOrderLogs(prev => [newOrder, ...prev])
-            // 전량 손절 주문 접수 즉시 보유 목록에서 제거 (잔고 폴링 대기 없이)
-            setHoldingStocks(prev => prev.filter(h => h.code !== stock.code))
-            setDetectedStocks(prev => prev.map(s =>
-              s.code === stock.code ? { ...s, isHolding: false } : s
-            ))
-            setOrderedOrHoldingStocks(prev => {
-              if (!prev.has(stock.code)) return prev
-              const next = new Set(prev)
-              next.delete(stock.code)
-              return next
-            })
-
-            setTimeout(() => {
-              setStopLossExecuting(prev => {
-                const next = new Set(prev)
-                next.delete(stock.code)
-                return next
-              })
-            }, 10000)
+            }, ...prev])
+            setHoldingStocks(prev => prev.filter(h => h.code !== stockCode))
+            setTimeout(clearExecuting, 10000)
           } else {
-            addLog(`[손절 실패] ${stock.name} 매도 주문 실패: ${sellResult?.message || '알 수 없음'}`, 'error')
-            setStopLossExecuting(prev => {
-              const next = new Set(prev)
-              next.delete(stock.code)
-              return next
-            })
+            addLog(`[손절 실패] ${stock.name}: ${sellResult?.message || '알 수 없음'}`, 'error')
+            stopLossCooldownRef.current.set(stockCode, Date.now() + 60000)
+            clearExecuting()
           }
         } catch (error: any) {
-          addLog(`[손절 오류] ${stock.name} 매도 중 오류: ${error.message}`, 'error')
-          setStopLossExecuting(prev => {
-            const next = new Set(prev)
-            next.delete(stock.code)
-            return next
-          })
+          const data = error.response?.data
+          const detail = data?.detail || data?.error || data?.returnMsg || error.message
+          const returnCode = data?.returnCode
+          addLog(
+            `[손절 오류] ${stock.name}: ${detail}${returnCode !== undefined ? ` (return_code: ${returnCode})` : ''}`,
+            'error'
+          )
+          // 실패 후 60초간 재시도 금지 (폭주 방지)
+          stopLossCooldownRef.current.set(stockCode, Date.now() + 60000)
+          clearExecuting()
         }
       }
 
       executeSellOrder()
     })
-  }, [holdingStocks, stopLossEnabled, stopLossRate, lossLimit, stepProfit.사용, stepProfit.손절, isRunning, isConnected, connected, selectedAccount])
+  }, [balanceData, holdingStocks, stopLossEnabled, stopLossRate, lossLimit, stepProfit.사용, stepProfit.손절, isRunning, isConnected, connected, selectedAccount])
 
   // 차트 데이터로 검색된 종목 화면 갱신 (주기적으로 차트 데이터 조회하여 가격 정보 업데이트)
   // 조건검색 직후에는 차트 데이터 조회를 지연시켜 API 제한 방지
