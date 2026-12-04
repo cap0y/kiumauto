@@ -1025,6 +1025,7 @@ const AutoTrading = () => {
     highPercent: 70,
     volume: 90,
     action: 60,
+    buyAction: 60,
     algorithm: 120,
     detectedTime: 100
   })
@@ -6787,6 +6788,104 @@ const AutoTrading = () => {
     }, 100)
   }
 
+  /** 검색된 종목 표에서 수동 매수 */
+  const handleManualBuy = async (stock: DetectedStock) => {
+    if (!selectedAccount) {
+      addLog('계좌를 선택해주세요', 'error')
+      toast.error('계좌를 먼저 선택하세요')
+      return
+    }
+    const stockCode = String(stock.code || '').trim()
+    if (!isValidOrderCode(stockCode, market)) {
+      addLog(`[수동매수] ${stock.name}: 지원하지 않는 종목코드`, 'warning')
+      return
+    }
+    const buyPrice = stock.price || 0
+    if (buyPrice <= 0) {
+      addLog(`[수동매수] ${stock.name}: 현재가가 없어 매수할 수 없습니다`, 'warning')
+      return
+    }
+    if (processingOrders.has(stockCode) || processingOrdersRef.current.has(stockCode)) {
+      addLog(`[수동매수] ${stock.name}: 이미 주문 처리 중`, 'warning')
+      return
+    }
+
+    const feeRate = feePercent / 100
+    const availableAmount = amountPerStock * (1 - feeRate)
+    let orderPrice = buyPrice
+    let orderOption = '03'
+    if (buyPriceSettings.종목별매수가격설정실행 && buyPriceSettings.매수가격옵션 === '지정가') {
+      const 호가비율 = buyPriceSettings.매수호가 / 100.0
+      orderPrice = market === 'US'
+        ? Math.floor(buyPrice * (1.0 - 호가비율) * 100) / 100
+        : Math.floor(buyPrice * (1.0 - 호가비율))
+      orderOption = '00'
+    } else if (buyPriceSettings.종목별매수가격설정실행 && buyPriceSettings.매수가격옵션 === '시장가') {
+      orderOption = '03'
+      orderPrice = buyPrice
+    }
+    const quantity = Math.floor(availableAmount / orderPrice)
+    if (quantity <= 0) {
+      addLog(`[수동매수] ${stock.name}: 수량 부족 (투자금액 ${fmtMoneyByMarket(amountPerStock, market)}, 가격 ${fmtMoneyByMarket(orderPrice, market)})`, 'warning')
+      return
+    }
+
+    const accountNo = selectedAccount.split('-')[0]
+    const accountProductCode = selectedAccount.split('-')[1] || '01'
+    processingOrdersRef.current.add(stockCode)
+    setProcessingOrders(prev => new Set(prev).add(stockCode))
+    try {
+      const orderResult = await kiwoomApi.placeOrder({
+        code: stockCode,
+        quantity,
+        price: orderPrice,
+        order_type: 'buy',
+        order_option: orderOption,
+        accountNo,
+        accountProductCode,
+        market,
+        exchange: stock.exchange,
+      })
+      lastOrderTimeRef.current = Date.now()
+      if (orderResult && (orderResult.success || orderResult.orderNumber)) {
+        setOrderedOrHoldingStocks(prev => new Set(prev).add(stockCode))
+        setOrderLogs(prev => [{
+          id: Date.now(),
+          date: new Date().toLocaleDateString('ko-KR'),
+          time: new Date().toLocaleTimeString('ko-KR'),
+          type: 'buy' as const,
+          stockName: stock.name,
+          stockCode,
+          quantity,
+          price: orderPrice,
+          status: '접수',
+          orderNumber: orderResult.orderNumber || orderResult.order_number,
+          isExecuted: false,
+          orderTimestamp: Date.now(),
+          isMarketOrder: orderOption === '03',
+          currentPrice: buyPrice,
+        }, ...prev])
+        addLog(`[수동매수] ${stock.name} ${quantity}주 주문 (${orderOption === '03' ? '시장가' : `지정가 ${fmtMoneyByMarket(orderPrice, market)}`})`, 'success')
+        toast.success(`${stock.name} 매수 주문`)
+      } else {
+        addLog(`[수동매수 실패] ${stock.name}: ${orderResult?.message || '알 수 없음'}`, 'error')
+      }
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || error.response?.data?.error || error.message
+      addLog(`[수동매수 실패] ${stock.name}: ${detail}`, 'error')
+      toast.error(`${stock.name} 매수 실패`)
+    } finally {
+      setTimeout(() => {
+        processingOrdersRef.current.delete(stockCode)
+        setProcessingOrders(prev => {
+          const next = new Set(prev)
+          next.delete(stockCode)
+          return next
+        })
+      }, 2000)
+    }
+  }
+
   const handleSellStock = async (stockCode: string, stockName: string) => {
     console.log(`[매도 함수 시작] ${stockName} (${stockCode}), 계좌: ${selectedAccount}, 연결: ${connected}`)
     
@@ -10150,6 +10249,56 @@ const AutoTrading = () => {
                       <th style={{ 
                         border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
                         padding: '2px 6px', 
+                        textAlign: 'center', 
+                        fontWeight: 'normal',
+                        backgroundImage: theme === 'dark' 
+                          ? 'linear-gradient(135deg, #f3f4f6 0%, #d1d5db 100%)'
+                          : 'linear-gradient(135deg, #111827 0%, #374151 100%)',
+                        WebkitBackgroundClip: 'text',
+                        WebkitTextFillColor: 'transparent',
+                        backgroundClip: 'text',
+                        color: theme === 'dark' ? '#f3f4f6' : '#111827',
+                        width: `${columnWidths.buyAction || 60}px`,
+                        position: 'relative',
+                        userSelect: 'none'
+                      }}>
+                        매수
+                        <div
+                          onMouseDown={(e) => handleResizeStart('buyAction', e)}
+                          style={{
+                            position: 'absolute',
+                            right: '-3px',
+                            top: 0,
+                            bottom: 0,
+                            width: '6px',
+                            cursor: 'col-resize',
+                            backgroundColor: resizingColumn === 'buyAction' 
+                              ? '#3b82f6' 
+                              : theme === 'dark' 
+                                ? 'rgba(255, 255, 255, 0.2)' 
+                                : 'rgba(0, 0, 0, 0.1)',
+                            zIndex: 1,
+                            transition: 'background-color 0.2s'
+                          }}
+                          onMouseEnter={(e) => {
+                            if (resizingColumn !== 'buyAction') {
+                              (e.currentTarget as HTMLElement).style.backgroundColor = theme === 'dark' 
+                                ? 'rgba(59, 130, 246, 0.5)' 
+                                : 'rgba(59, 130, 246, 0.3)'
+                            }
+                          }}
+                          onMouseLeave={(e) => {
+                            if (resizingColumn !== 'buyAction') {
+                              (e.currentTarget as HTMLElement).style.backgroundColor = theme === 'dark' 
+                                ? 'rgba(255, 255, 255, 0.2)' 
+                                : 'rgba(0, 0, 0, 0.1)'
+                            }
+                          }}
+                        />
+                      </th>
+                      <th style={{ 
+                        border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
+                        padding: '2px 6px', 
                         textAlign: 'left', 
                         fontWeight: 'normal',
                         backgroundImage: theme === 'dark' 
@@ -10413,6 +10562,36 @@ const AutoTrading = () => {
                           </td>
                           <td style={{ 
                             border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
+                            padding: '2px 6px', 
+                            textAlign: 'center', 
+                            lineHeight: '1.2',
+                            width: `${columnWidths.buyAction || 60}px`
+                          }}>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleManualBuy(stock)
+                              }}
+                              disabled={processingOrders.has(stock.code)}
+                              style={{
+                                padding: '1px 4px',
+                                backgroundImage: processingOrders.has(stock.code)
+                                  ? 'linear-gradient(135deg, #9ca3af 0%, #6b7280 100%)'
+                                  : 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
+                                color: 'white',
+                                border: 'none',
+                                borderRadius: '8px',
+                                cursor: processingOrders.has(stock.code) ? 'not-allowed' : 'pointer',
+                                fontSize: '9px',
+                                fontWeight: 500,
+                                lineHeight: '1.2'
+                              }}
+                            >
+                              {processingOrders.has(stock.code) ? '주문중' : '매수'}
+                            </button>
+                          </td>
+                          <td style={{ 
+                            border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
                             padding: '2px 6px',
                             whiteSpace: 'nowrap',
                             overflow: 'hidden',
@@ -10441,7 +10620,7 @@ const AutoTrading = () => {
                       })
                     ) : (
                       <tr>
-                        <td colSpan={10} style={{ 
+                        <td colSpan={11} style={{ 
                           border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
                           padding: '32px', 
                           textAlign: 'center',

@@ -750,16 +750,22 @@ export class KiwoomService {
     }
 
     const trId = order.order_type === 'buy' ? 'ust20000' : 'ust20001'
+    // 미국주식 단가 규칙: $1 미만 소수 4자리, $1 이상 소수 2자리 (1517 오류 방지)
+    const formatUsOrdUv = (p: number) =>
+      p < 1
+        ? (Math.round(p * 10000) / 10000).toFixed(4)
+        : (Math.round(p * 100) / 100).toFixed(2)
     // 미국주식 매매구분: 00 지정가, 03 시장가 (국내의 '0'/'3'과 다르다)
+    const ordUv = isLimit ? formatUsOrdUv(price) : ''
     const body = {
       stex_tp: stexTp,
       stk_cd: ticker,
       ord_qty: String(quantity),
-      ord_uv: isLimit ? price.toFixed(4) : '',
+      ord_uv: ordUv,
       trde_tp: isLimit ? '00' : '03',
     }
 
-    console.log(`[미국주식 주문] ${trId} ${ticker}(${stexTp}) ${quantity}주 ${isLimit ? `지정가 $${price}` : '시장가'}`)
+    console.log(`[미국주식 주문] ${trId} ${ticker}(${stexTp}) ${quantity}주 ${isLimit ? `지정가 $${ordUv}` : '시장가'}`)
 
     try {
       const data = await this.request('/api/us/ordr', trId, body)
