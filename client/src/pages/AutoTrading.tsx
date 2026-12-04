@@ -8332,7 +8332,7 @@ const AutoTrading = () => {
           }
           .at-conditions-cards {
             display: block;
-            column-count: 2;
+            column-count: 3;
             column-gap: 10px;
           }
           .at-conditions-cards > div {
