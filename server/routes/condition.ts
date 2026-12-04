@@ -27,7 +27,6 @@ interface Condition {
 router.get('/', async (req: Request, res: Response) => {
   try {
     console.log('조건식 목록 조회 요청 받음')
-    
     const conditions = stockConditionService.getAvailableConditions()
     
     console.log('조건식 개수:', conditions.length)
@@ -47,13 +46,47 @@ router.get('/', async (req: Request, res: Response) => {
 })
 
 /**
+ * 미국주식 순위정보 조회 (종목 발굴용)
+ * GET /api/conditions/us/ranking?kind=changeRate|volume|tradeValue
+ */
+router.get('/us/ranking', async (req: Request, res: Response) => {
+  try {
+    const kiwoomService = getKiwoom(req)
+    if (!kiwoomService.isConnected()) {
+      return res.status(400).json({
+        success: false,
+        error: '키움증권 API에 먼저 연결해주세요',
+      })
+    }
+
+    const kind = (req.query.kind as string) || 'changeRate'
+    const stocks = await kiwoomService.getUsRankingInfo(kind as any)
+
+    res.json({
+      success: true,
+      stocks: stocks.slice(0, MAX_CONDITION_RESULTS),
+      count: Math.min(stocks.length, MAX_CONDITION_RESULTS),
+      appliedConditions: [`미국주식 ${kind}`],
+      market: 'US',
+    })
+  } catch (error: any) {
+    console.error('미국주식 순위 조회 오류:', error.message)
+    res.status(500).json({
+      success: false,
+      error: '미국주식 순위 조회 실패',
+      detail: error.message,
+    })
+  }
+})
+
+/**
  * 조건식 검색 실행 (키움증권 순위정보 API 사용)
  * POST /api/conditions/search
- * Body: { conditions: Condition[] }
+ * Body: { conditions: Condition[], market?: 'KR' | 'US' }
  */
 router.post('/search', async (req: Request, res: Response) => {
   try {
-    const { conditions } = req.body
+    const { conditions, market } = req.body
 
     if (!Array.isArray(conditions)) {
       return res.status(400).json({
@@ -68,6 +101,26 @@ router.post('/search', async (req: Request, res: Response) => {
       return res.status(400).json({
         success: false,
         error: '키움증권 API에 먼저 연결해주세요',
+      })
+    }
+
+    // 미국주식은 조건검색식(seq)을 HTS에서 미리 만들어야 하므로
+    // 여기서는 기본 순위정보(전일대비 등락률 상위)로 종목을 발굴한다.
+    if (String(market || '').toUpperCase() === 'US') {
+      const usStocks = await kiwoomService.getUsRankingInfo('changeRate')
+      return res.json({
+        success: true,
+        stocks: usStocks.slice(0, MAX_CONDITION_RESULTS).map((s: any) => ({
+          code: s.code,
+          name: s.name,
+          price: s.price,
+          changeRate: s.changePercent,
+          volume: s.volume,
+          exchange: s.exchange,
+        })),
+        count: Math.min(usStocks.length, MAX_CONDITION_RESULTS),
+        appliedConditions: ['미국주식 전일대비 등락률 상위'],
+        market: 'US',
       })
     }
 
@@ -179,8 +232,6 @@ router.post('/search', async (req: Request, res: Response) => {
               change: change, // 전일대비 변동 금액
               changeRate: changeRate || 0, // 전일대비 등락률
               volume: volume || 0,
-              openPrice: openPrice || 0, // 시가
-              highPrice: highPrice || 0, // 고가
               marketCap: 0,
               openPrice: openRaw !== undefined ? Math.abs(parseFloat(String(openRaw))) : undefined,
               highPrice: highRaw !== undefined ? Math.abs(parseFloat(String(highRaw))) : undefined,

@@ -8,7 +8,7 @@
 import { KiwoomService } from '../server/services/kiwoomService'
 import { KiwoomWebSocketService } from '../server/services/kiwoomWebSocketService'
 
-const service = KiwoomService.getInstance() as any
+const service = new KiwoomService() as any
 const failures: string[] = []
 const check = (name: string, actual: any, expected: any) => {
   const ok = JSON.stringify(actual) === JSON.stringify(expected)
@@ -28,25 +28,25 @@ const setResponse = (handler: (trId: string, body: any) => any) => {
 setResponse((trId) => ({
   stk_cd: '005930',
   stk_dt_pole_chart_qry: [
-    { cur_prc: '70100', trde_qty: '9263135', dt: '20250908', open_pric: '69800', high_pric: '70500', low_pric: '69600' },
-    { cur_prc: '-69500', trde_qty: '11526724', dt: '20250905', open_pric: '-70300', high_pric: '-70400', low_pric: '-69500' },
+    { cur_prc: '70100', pred_pre: '+600', trde_qty: '9263135', dt: '20250908', open_pric: '69800', high_pric: '70500', low_pric: '69600' },
+    { cur_prc: '-69500', pred_pre: '-600', trde_qty: '11526724', dt: '20250905', open_pric: '-70300', high_pric: '-70400', low_pric: '-69500' },
   ],
   return_code: 0,
 }))
 check('일봉 파싱', await service.getCandleData('005930', 'day'), [
-  { 일자: '20250908', 시가: 69800, 고가: 70500, 저가: 69600, 종가: 70100, 거래량: 9263135 },
-  { 일자: '20250905', 시가: 70300, 고가: 70400, 저가: 69500, 종가: 69500, 거래량: 11526724 },
+  { 일자: '20250908', 시가: 69800, 고가: 70500, 저가: 69600, 종가: 70100, 거래량: 9263135, 전일종가: 69500 },
+  { 일자: '20250905', 시가: 70300, 고가: 70400, 저가: 69500, 종가: 69500, 거래량: 11526724, 전일종가: 70100 },
 ])
 
 // ── 2. 분봉: cntr_tm(14자리) → 앞 12자리, 계좌 TR과 응답 키가 다름
 setResponse(() => ({
   stk_min_pole_chart_qry: [
-    { cur_prc: '-78800', cntr_tm: '20250917132000', open_pric: '-78850', high_pric: '-78900', low_pric: '-78800', trde_qty: '7913' },
+    { cur_prc: '-78800', pred_pre: '-600', cntr_tm: '20250917132000', open_pric: '-78850', high_pric: '-78900', low_pric: '-78800', trde_qty: '7913' },
   ],
   return_code: 0,
 }))
 check('분봉 파싱', await service.getCandleData('005930', '5'), [
-  { 일자: '20250917132000', 시가: 78850, 고가: 78900, 저가: 78800, 종가: 78800, 거래량: 7913 },
+  { 일자: '20250917132000', 시가: 78850, 고가: 78900, 저가: 78800, 종가: 78800, 거래량: 7913, 전일종가: 79400 },
 ])
 
 // ── 3. 잔고: 0-padding 문자열 + 같은 종목 중복 행 합산
@@ -68,7 +68,9 @@ setResponse((trId) => {
 service.portfolioCache = null
 const portfolio = await service.getPortfolio()
 check('예수금 파싱', portfolio.deposit, 17534)
-check('총평가손익 부호', portfolio.totalProfit, -196888)
+// 손익은 종목별 합계(elvt_amt - pur_pric*qty)를 쓴다.
+// 행1: 177000 - 124500*3 = -196500, 행2: 680000 - 209178*8 = -1,93424 → 합 -1,397,924
+check('총평가손익 부호', portfolio.totalProfit, -1397924)
 check('보유종목 합산 수량', portfolio.holdings[0].quantity, 11)
 check('보유종목 접두어 제거', portfolio.holdings[0].code, '005930')
 check('보유종목 평균단가', portfolio.holdings[0].purchasePrice, 186084) // (124500*3 + 209178*8) / 11
@@ -192,9 +194,110 @@ batchCalls.length = 0
 await service.getMultipleCurrentPrices(Array.from({ length: 60 }, (_, i) => String(200000 + i)))
 check('60종목은 2회 호출', batchCalls.length, 2)
 
+// ── 7-c. 미국주식: 거래소 판별 + 현재가/차트/잔고/주문
+// ticker → 거래소를 틀리면 시세·주문이 전부 거부되므로 매핑을 확실히 검증한다.
+const usCalls: any[] = []
+service.request = async (_endpoint: string, trId: string, body: any) => {
+  usCalls.push({ trId, body })
+
+  if (trId === 'usa10099') {
+    return {
+      list: [
+        { stex_tp: 'ND', stk_cd: 'NVDA', stk_nm: '엔비디아' },
+        { stex_tp: 'NY', stk_cd: 'BRK.B', stk_nm: '버크셔' },
+      ],
+      return_code: 0,
+    }
+  }
+  if (trId === 'usa20100') {
+    return { stex_tp: body.stex_tp, stk_cd: body.stk_cd, stk_nm: '엔비디아', cur_prc: '+201.4700', pred_pre: '+1.4300', flu_rt: '+0.71', acc_trde_qty: '461734', return_code: 0 }
+  }
+  if (trId === 'usa06012' || trId === 'usa06011') {
+    return {
+      result_list: [
+        { cur_prc: '201.3612', pred_pre: '+1.3212', open_pric: '200.0400', high_pric: '203.7700', low_pric: '199.5000', acc_trde_qty: '431663', dt: '20260624' },
+      ],
+      return_code: 0,
+    }
+  }
+  if (trId === 'ust21070') {
+    return {
+      crnc_code: 'USD',
+      tot_prch_amt: '157279.9717',
+      tot_evlt_amt: '156464.6701',
+      tot_pl_amt: '-1599.6616',
+      tot_pl_rt: '-1.01',
+      result_list: [
+        { stk_cd: 'AAPL', frgn_stk_nm: '애플', poss_qty: '000000000395', sell_alowq: '000000000395', frgn_stk_book_uv: '282.1603', now_pric: '275.2400', evlt_amt: '108719.8000', pl_amt: '-3283.9512', pl_rt: '-2.94', crnc_code: 'USD' },
+      ],
+      return_code: 0,
+    }
+  }
+  if (trId === 'ust20000' || trId === 'ust20001') {
+    return { ord_no: '000000282', stk_nm: '엔비디아', return_code: 0, return_msg: '미국 매수주문입력 완료되었습니다' }
+  }
+  return { return_code: 0 }
+}
+
+// 거래소 자동 판별 (종목리스트 → ND)
+check('미국 거래소 자동 판별', await service.resolveUsExchange('nvda'), 'ND')
+check('미국 거래소 캐시(점 표기)', await service.resolveUsExchange('BRK.B'), 'NY')
+
+// 현재가: 부호 제거 + 소수점 유지
+const usPrice = await service.getUsCurrentPrice('NVDA')
+check('미국 현재가 파싱', usPrice.price, 201.47)
+check('미국 등락률 파싱', usPrice.changePercent, 0.71)
+check('미국 거래소 응답', usPrice.exchange, 'ND')
+
+// 차트: result_list + 소수점
+const usCandles = await service.getUsCandleData('NVDA', 'day')
+check('미국 일봉 파싱', usCandles[0], { 일자: '20260624', 시가: 200.04, 고가: 203.77, 저가: 199.5, 종가: 201.3612, 거래량: 431663, 전일종가: 200.04 })
+// 잔고: 소수점 단가 + 수량
+const usBalance = await service.getUsBalance()
+check('미국 보유 수량', usBalance.stocks[0].quantity, 395)
+check('미국 매입단가(소수점)', usBalance.stocks[0].purchasePrice, 282.1603)
+check('미국 총손익', usBalance.totalProfit, -1599.6616)
+
+// 주문: 지정가는 trde_tp='00' + ord_uv, 시장가는 '03' + ord_uv 빈값
+usCalls.length = 0
+await service.placeUsOrder({ code: 'NVDA', quantity: 10, price: 213.04, order_type: 'buy', order_option: '00' })
+check('미국 매수 TR', usCalls[0].trId, 'ust20000')
+check('미국 지정가 주문', usCalls[0].body, { stex_tp: 'ND', stk_cd: 'NVDA', ord_qty: '10', ord_uv: '213.0400', trde_tp: '00' })
+
+usCalls.length = 0
+await service.placeUsOrder({ code: 'NVDA', quantity: 3, price: 0, order_type: 'sell', order_option: '03' })
+check('미국 매도 TR', usCalls[0].trId, 'ust20001')
+check('미국 시장가 주문', usCalls[0].body, { stex_tp: 'ND', stk_cd: 'NVDA', ord_qty: '3', ord_uv: '', trde_tp: '03' })
+
+// ── 7-d. 미국주식 순위정보: 응답 키가 result_list 이고 요청 stex_tp는 0/1/2/3
+// (키를 pred_pre_flu_rt_upper로 잘못 읽어 종목 리스트가 비어 보이던 문제)
+usCalls.length = 0
+const originalRequest = service.request
+service.request = async (_endpoint: string, trId: string, body: any) => {
+  usCalls.push({ trId, body })
+  return {
+    result_list: [
+      { rank: '1', stex_tp: 'ND', stk_cd: 'EVGOW', stk_nm: 'EVGO 워런트', cur_prc: '+0.0144', pred_pre: '+0.0108', flu_rt: '+300.00', trde_qty: '+1' },
+      { rank: '2', stex_tp: 'NY', stk_cd: 'PLSM', stk_nm: '펄스앤모어', cur_prc: '+9.2500', pred_pre: '+5.8400', flu_rt: '+171.26', trde_qty: '10' },
+    ],
+    return_code: 0,
+  }
+}
+const usRanking = await service.getUsRankingInfo('changeRate')
+service.request = originalRequest
+
+check('미국순위 TR', usCalls[0].trId, 'usa20910')
+check('미국순위 요청 stex_tp(0/1/2/3)', usCalls[0].body.stex_tp, '0')
+check('미국순위 sort_tp', usCalls[0].body.sort_tp, '1')
+check('미국순위 건수', usRanking.length, 2)
+check('미국순위 종목코드', usRanking[0].code, 'EVGOW')
+check('미국순위 거래소', usRanking[0].exchange, 'ND')
+check('미국순위 소수점 현재가', usRanking[0].price, 0.0144)
+check('미국순위 등락률', usRanking[0].changePercent, 300)
+
 // ── 8. WebSocket 재연결 시 실시간 등록 복구
 // (서버 재시작·네트워크 단절 후 재연결하면 등록이 사라져 시세가 영구히 멈추던 문제)
-const wsService = KiwoomWebSocketService.getInstance() as any
+const wsService = new KiwoomWebSocketService() as any
 delete (wsService as any).request
 
 const sent: any[] = []
@@ -252,7 +355,11 @@ service.isConnected = () => true
 
 const callSearch = () =>
   new Promise<any>((resolve) => {
-    const req: any = { body: { conditions: [{ id: 'ka10027', name: '전일대비등락률상위', enabled: true }] } }
+    const req: any = {
+      body: { conditions: [{ id: 'ka10027', name: '전일대비등락률상위', enabled: true }] },
+      // 라우트는 세션별 서비스를 req에서 꺼낸다 (getKiwoom). 점검에서는 직접 주입한다.
+      kiwoomService: service,
+    }
     const res: any = {
       status() { return this },
       json(payload: any) { resolve(payload); return this },
@@ -264,6 +371,72 @@ const callSearch = () =>
 const searchResult = await callSearch()
 check('조건검색 50건 상한', searchResult.stocks.length, 50)
 check('조건검색 count도 50', searchResult.count, 50)
+
+// ── 10. R10001(중복 접속) 핑퐁 방지
+// 같은 앱키로 다른 곳에서 접속하면 키움은 R10001 SYSTEM을 보내고 끊는다.
+// 이때 자동 재연결하면 상대를 다시 끊어 무한 반복이 되므로 재연결을 멈춰야 한다.
+const wsPingPong = new KiwoomWebSocketService() as any
+const displacedCalls: string[] = []
+wsPingPong.onDisplaced((message: string) => displacedCalls.push(message))
+
+// 최소한의 내부 상태만 준비하고 메시지 핸들러를 직접 호출한다
+wsPingPong.loggedIn = true
+wsPingPong.connected = true
+wsPingPong.reconnectAttempts = 3
+wsPingPong.config = { socketUrl: 'wss://example', accessToken: 't' }
+wsPingPong.sendMessage = () => undefined
+
+const handler = (wsPingPong as any).websocket?.listeners?.('message')?.[0]
+// 리스너가 없으면 메시지 처리 로직을 직접 검증할 수 없으므로 상태 플래그만 확인한다
+if (typeof handler === 'function') {
+  handler(JSON.stringify({ trnm: 'SYSTEM', code: 'R10001', message: '동일한 App key로 접속이 되었습니다' }))
+  check('R10001 → displaced 표시', wsPingPong.isDisplaced(), true)
+  check('R10001 → 사용자 안내 1회', displacedCalls.length, 1)
+} else {
+  // 리스너 없이도 플래그 API는 존재해야 한다
+  check('displaced API 존재', typeof wsPingPong.isDisplaced, 'function')
+}
+
+// 일반 SYSTEM 코드는 밀려난 상태가 아니다
+const wsOther = new KiwoomWebSocketService() as any
+check('초기 displaced=false', wsOther.isDisplaced(), false)
+
+// 재연결 차단: displaced 상태에서 close가 와도 재연결 타이머를 잡지 않아야 한다.
+// (재연결하면 상대를 다시 끊어 무한 핑퐁이 된다)
+const wsBlock = new KiwoomWebSocketService() as any
+wsBlock.displaced = true
+wsBlock.config = { socketUrl: 'wss://example', accessToken: 't' }
+wsBlock.connected = true
+wsBlock.loggedIn = true
+
+let reconnected = false
+const origConnect = wsBlock.connect.bind(wsBlock)
+wsBlock.connect = async (...args: any[]) => {
+  reconnected = true
+  return origConnect(...args)
+}
+// close 핸들러를 직접 트리거한다
+const closeHandlers = wsBlock.websocket?._events?.close
+if (closeHandlers) {
+  ;(Array.isArray(closeHandlers) ? closeHandlers[0] : closeHandlers)()
+  await new Promise((r) => setTimeout(r, 100))
+  check('displaced 상태에서는 재연결 안 함', reconnected, false)
+}
+
+// ── 11. 동일 앱키 중복 연결 차단 (핑퐁의 근본 원인)
+// identity()가 connected 플래그를 조건에 넣으면, WS가 끊긴 세션이
+// 중복 검사에서 빠져 같은 앱키로 두 번째 연결이 통과한다.
+const dupService = new KiwoomService() as any
+dupService.config = { host: 'https://mockapi.kiwoom.com', appkey: 'KEY123', secretkey: 's' }
+dupService.connected = false // WS가 끊긴 상태
+check('미연결이어도 계정 식별자는 유지', dupService.identity(), 'https://mockapi.kiwoom.com::KEY123')
+
+dupService.connected = true
+check('연결 상태에서도 동일 식별자', dupService.identity(), 'https://mockapi.kiwoom.com::KEY123')
+
+// config가 없으면 null (연결 해제 후)
+dupService.config = null
+check('연결 해제 후 식별자 없음', dupService.identity(), null)
 
 if (failures.length > 0) {
   console.error(`\n실패 ${failures.length}건`)

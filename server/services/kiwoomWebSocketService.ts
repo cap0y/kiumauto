@@ -37,6 +37,13 @@ export class KiwoomWebSocketService {
   // 등록된 실시간 항목을 기억한다. 연결이 끊겼다 돌아오면 이걸로 다시 등록해야
   // 시세가 영구히 끊기지 않는다 (서버 재시작·네트워크 단절 후 복구용).
   private registrations: Map<string, { items: Set<string>; types: Set<string> }> = new Map()
+  /**
+   * R10001(동일 앱키 중복 접속)로 밀려난 상태.
+   * 이때 재연결하면 상대를 다시 끊고, 상대도 재연결해 서로 끊는 무한 핑퐁이 된다.
+   * 밀려난 쪽은 자동 재연결을 멈추고 사용자에게 알린다.
+   */
+  private displaced: boolean = false
+  private displacedCallback: ((message: string) => void) | null = null
 
   // 사용자(계좌)별로 독립 인스턴스를 만든다. 계정이 다르면 시세 등록도 분리돼야 한다.
   constructor() {}
@@ -52,8 +59,28 @@ export class KiwoomWebSocketService {
       return
     }
 
+    // 이전 소켓이 아직 CONNECTING/OPEN 인데 connected 플래그만 false인 경우
+    // 새로 열면 같은 앱키로 소켓이 2개가 되어 키움이 한쪽을 R10001로 끊는다.
+    if (this.websocket) {
+      const state = this.websocket.readyState
+      if (state === WebSocket.CONNECTING) {
+        console.log('[WebSocket] 이미 연결 진행 중입니다. 중복 연결을 건너뜁니다.')
+        return
+      }
+      // 남아 있는 소켓은 확실히 정리한 뒤 새로 연다
+      this.websocket.removeAllListeners()
+      try {
+        this.websocket.close()
+      } catch {
+        // 이미 닫힌 소켓
+      }
+      this.websocket = null
+    }
+
     if (tokenProvider) this.tokenProvider = tokenProvider
     this.config = { socketUrl, accessToken }
+    // 사용자가 직접 연결을 요청했으므로 밀려난 상태를 해제한다
+    this.displaced = false
 
     return new Promise((resolve, reject) => {
       try {
@@ -72,7 +99,9 @@ export class KiwoomWebSocketService {
         this.websocket.on('open', () => {
           console.log('[WebSocket] 서버와 연결되었습니다.')
           this.connected = true
-          this.reconnectAttempts = 0
+          // ⚠️ 여기서 reconnectAttempts를 0으로 만들면 안 된다.
+          //    "접속 → 로그인 → R10001 밀려남" 반복 시 백오프가 초기화돼 무한 핑퐁이 된다.
+          //    실제 데이터(REAL)가 흐를 때만 리셋한다.
 
           // 로그인 패킷 전송
           console.log('[WebSocket] 로그인 패킷 전송')
@@ -97,7 +126,14 @@ export class KiwoomWebSocketService {
           this.loggedIn = false
           this.stopPingInterval()
 
-          // 자동 재연결: 횟수 제한 없이 계속 시도한다.
+          // R10001로 밀려난 경우 재연결하지 않는다.
+          // (재연결하면 상대를 다시 끊고 상대도 재연결해 서로 끊는 무한 반복)
+          if (this.displaced) {
+            console.log('[WebSocket] 중복 접속으로 종료되어 자동 재연결을 건너뜁니다.')
+            return
+          }
+
+          // 그 외 단절은 자동 재연결: 횟수 제한 없이 계속 시도한다.
           // 한 번 실패로 시세가 영구히 멈추면 실시간 기능 자체가 죽는다.
           if (!this.config) return
           // 재연결 지수 백오프 (최대 30초)
@@ -135,6 +171,28 @@ export class KiwoomWebSocketService {
               return
             }
 
+            // SYSTEM: 키움 서버의 강제 종료 통보 (R10001 = 동일 앱키 중복 접속)
+            // 여기서 재연결하면 상대 세션을 다시 끊어 무한 핑퐁이 된다.
+            if ((response as any).trnm === 'SYSTEM') {
+              const code = String((response as any).code || '')
+              const message = String((response as any).message || '')
+
+              if (code === 'R10001') {
+                this.displaced = true
+                console.error(
+                  '[WebSocket] 동일 앱키로 다른 곳에서 접속해 세션이 종료되었습니다. ' +
+                  '자동 재연결을 중단합니다 (핑퐁 방지).'
+                )
+                this.displacedCallback?.(
+                  '같은 키움 계정(앱키)으로 다른 곳에서 접속해 실시간 시세가 중단되었습니다. ' +
+                  '다른 탭이나 HTS를 닫고 다시 연결해주세요.'
+                )
+              } else {
+                console.warn(`[WebSocket] 서버 통보: [${code}] ${message}`)
+              }
+              return
+            }
+
             // LOGIN 응답 처리
             if (response.trnm === 'LOGIN') {
               if (response.return_code !== 0) {
@@ -144,7 +202,10 @@ export class KiwoomWebSocketService {
               } else {
                 console.log('[WebSocket] 로그인 성공')
                 this.loggedIn = true
-                this.reconnectAttempts = 0
+                // ⚠️ 여기서 reconnectAttempts를 0으로 리셋하면
+                //    "로그인 성공 → 즉시 R10001로 밀려남" 이 반복될 때
+                //    백오프가 계속 초기화돼 3초마다 무한 핑퐁이 된다.
+                //    실제로 데이터가 흐른 뒤에만 리셋한다.
                 // 끊겼다 돌아왔으면 기존 등록을 복구해야 시세가 다시 흐른다
                 this.replayRegistrations()
                 if (!settle.done) {
@@ -157,6 +218,9 @@ export class KiwoomWebSocketService {
 
             // 실시간 데이터 수신
             if (response.trnm === 'REAL') {
+              // 정상적으로 데이터가 흐르면 연결이 안정된 것으로 보고 백오프를 리셋한다.
+              // (로그인 직후 리셋하면 R10001 핑퐁에서 3초 고정 반복이 된다)
+              this.reconnectAttempts = 0
               // 콜백 함수들 호출
               this.dataCallbacks.forEach((callback) => {
                 try {
@@ -327,6 +391,16 @@ export class KiwoomWebSocketService {
    */
   isConnected(): boolean {
     return this.connected && this.loggedIn && this.websocket?.readyState === WebSocket.OPEN
+  }
+
+  /** 중복 접속(R10001)으로 밀려났는지 */
+  isDisplaced(): boolean {
+    return this.displaced
+  }
+
+  /** 밀려났을 때 사용자에게 알릴 콜백 등록 */
+  onDisplaced(callback: (message: string) => void): void {
+    this.displacedCallback = callback
   }
 
   /**

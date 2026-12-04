@@ -3,6 +3,7 @@
  */
 import { Router, Request, Response } from 'express'
 import { getKiwoom } from '../middleware/auth'
+import { isUsTicker as isUsTickerForRoute, resolveMarket as resolveMarketForRoute } from '../services/kiwoomService'
 
 const router = Router()
 
@@ -25,16 +26,12 @@ router.post('/', async (req: Request, res: Response) => {
     }
 
     // 키움 주문 API(kt10000/kt10001)는 계좌번호를 받지 않는다 (토큰 계좌 기준)
-    
-    // 종목코드 형식 검증 (6자리 숫자만 허용)
-    const stockCode = String(code).trim()
-    if (!/^\d{6}$/.test(stockCode)) {
-      return res.status(400).json({
-        error: `지원하지 않는 종목코드 형식입니다: ${stockCode}`,
-        detail: '6자리 숫자 종목코드만 지원됩니다 (ELW, ETF 등 비표준 종목코드는 제외)'
-      })
-    }
-    
+
+    // 미국주식 티커면 미국주식 주문(ust20000/ust20001)으로 분기한다.
+    // 6자리 숫자는 시장 선택과 무관하게 국내 주문으로 보낸다 (잘못된 계좌로 나가면 사고).
+    const orderMarket = resolveMarketForRoute(code, req.body.market)
+    const isUs = orderMarket === 'US'
+
     // 주문 수량 검증
     if (quantity <= 0 || !Number.isInteger(Number(quantity))) {
       return res.status(400).json({
@@ -46,6 +43,29 @@ router.post('/', async (req: Request, res: Response) => {
     if (order_option === '00' && (!price || price <= 0)) {
       return res.status(400).json({
         error: '지정가 주문 시 주문 가격이 필요합니다'
+      })
+    }
+
+    if (isUs) {
+      const usResult = await kiwoomService.placeUsOrder(
+        {
+          code,
+          quantity,
+          price: price || 0,
+          order_type,
+          order_option: order_option || '03',
+        },
+        req.body.exchange // ND/NY/NA (없으면 서버가 자동 판별)
+      )
+      return res.json(usResult)
+    }
+
+    // 국내주식 종목코드 형식 검증 (6자리 숫자만 허용)
+    const stockCode = String(code).trim()
+    if (!/^\d{6}$/.test(stockCode)) {
+      return res.status(400).json({
+        error: `지원하지 않는 종목코드 형식입니다: ${stockCode}`,
+        detail: '6자리 숫자 종목코드만 지원됩니다 (해외주식은 market=US로 요청하세요)'
       })
     }
 

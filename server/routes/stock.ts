@@ -3,6 +3,7 @@
  */
 import { Router, Request, Response } from 'express'
 import { getKiwoom } from '../middleware/auth'
+import { isUsTicker as isUsTickerForRoute, resolveMarket as resolveMarketForRoute } from '../services/kiwoomService'
 
 const router = Router()
 
@@ -17,6 +18,13 @@ router.get('/', async (req: Request, res: Response) => {
     }
 
     const market = req.query.market as string || '0'
+
+    // market=US 이면 미국주식 종목리스트(usa10099)를 반환한다
+    if (market === 'US') {
+      const stocks = await kiwoomService.getUsStockList()
+      return res.json({ stocks })
+    }
+
     const stocks = await kiwoomService.getStockList(market)
     res.json({ stocks })
   } catch (error: any) {
@@ -65,7 +73,11 @@ router.get('/:code/price', async (req: Request, res: Response) => {
     }
 
     const { code } = req.params
-    const priceData = await kiwoomService.getCurrentPrice(code)
+    // 국내 6자리 코드는 시장 선택과 무관하게 국내 API로 보낸다
+    const routeMarket = resolveMarketForRoute(code, req.query.market as string)
+    const priceData = routeMarket === 'US'
+      ? await kiwoomService.getUsCurrentPrice(code)
+      : await kiwoomService.getCurrentPrice(code)
     
     // 빈 객체가 아닌 경우에만 정상 응답
     if (priceData && Object.keys(priceData).length > 0) {
@@ -120,7 +132,14 @@ router.post('/prices/batch', async (req: Request, res: Response) => {
 
     // 최대 100개까지만 처리 (ka10095 배치로 종목당 지연 없음)
     const limitedCodes = codes.slice(0, 100)
-    const prices = await kiwoomService.getMultipleCurrentPrices(limitedCodes)
+    // 6자리 숫자가 아닌 티커가 섞였을 때만 미국주식으로 조회한다
+    // (시장 선택값만 믿으면 국내 종목이 미국 API로 나가 실패한다)
+    const nonKrCodes = limitedCodes.filter((c: string) => !/^\d{6}$/.test(String(c).trim()))
+    const isUs = nonKrCodes.length > 0 && nonKrCodes.every((c: string) => isUsTickerForRoute(c))
+
+    const prices = isUs
+      ? await kiwoomService.getUsMultipleCurrentPrices(limitedCodes)
+      : await kiwoomService.getMultipleCurrentPrices(limitedCodes)
     
     res.json({ prices })
   } catch (error: any) {
@@ -147,7 +166,11 @@ router.get('/:code/candle', async (req: Request, res: Response) => {
     const start = req.query.start as string || ''
     const end = req.query.end as string || ''
 
-    const candles = await kiwoomService.getCandleData(code, period, start, end)
+    // 국내 6자리 코드는 시장 선택과 무관하게 국내 차트 API로 보낸다
+    const routeMarket = resolveMarketForRoute(code, req.query.market as string)
+    const candles = routeMarket === 'US'
+      ? await kiwoomService.getUsCandleData(code, period, start)
+      : await kiwoomService.getCandleData(code, period, start, end)
     res.json({ candles })
   } catch (error: any) {
     // 요청 한도 초과는 429로 그대로 알려야 클라이언트가 재시도/백오프를 판단할 수 있다

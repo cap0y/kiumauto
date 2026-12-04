@@ -35,6 +35,36 @@ interface OrderRequest {
   order_option: string // '00': 지정가, '03': 시장가
 }
 
+/** 시장 구분. 미국주식은 거래소(NASDAQ/NYSE/AMEX) 코드가 추가로 필요하다. */
+export type Market = 'KR' | 'US'
+
+// 미국주식 거래소구분 (stex_tp)
+export const US_EXCHANGES = ['ND', 'NY', 'NA'] as const
+export type UsExchange = (typeof US_EXCHANGES)[number]
+
+/** 미국주식 종목코드는 티커(AAPL 등)이므로 국내 6자리 숫자 규칙이 적용되지 않는다. */
+export function isUsTicker(code: string): boolean {
+  return /^[A-Z][A-Z0-9.\-]{0,11}$/.test(String(code || '').trim().toUpperCase())
+}
+
+/** 국내 종목코드(6자리 숫자)인지 */
+export function isKrCode(code: string): boolean {
+  return /^\d{6}$/.test(String(code || '').trim())
+}
+
+/**
+ * 주문/조회 경로를 정한다.
+ * 시장 선택값이 미국이어도 6자리 숫자 코드는 국내로 보낸다.
+ * (시장만 보고 라우팅하면 국내 종목이 미국 API로 나가 '거래소를 찾을 수 없습니다' 오류가 난다)
+ */
+export function resolveMarket(code: string, marketFlag?: string): Market {
+  const value = String(code || '').trim()
+  if (isKrCode(value)) return 'KR'
+  if (isUsTicker(value)) return 'US'
+  // 판별 불가하면 선택값을 따른다 (기본 국내)
+  return String(marketFlag || '').toUpperCase() === 'US' ? 'US' : 'KR'
+}
+
 // 차트 TR: URL은 같고 api-id와 응답 배열 키만 다르다
 const CHART_TR: Record<string, { trId: string; key: string; timeField: string }> = {
   tick: { trId: 'ka10079', key: 'stk_tic_chart_qry', timeField: 'cntr_tm' },
@@ -46,6 +76,35 @@ const CHART_TR: Record<string, { trId: string; key: string; timeField: string }>
 const MINUTE_SCOPE: Record<string, string> = {
   min: '1', '1': '1', '3': '3', '5': '5', '10': '10',
   '15': '15', '30': '30', '45': '45', '60': '60',
+}
+
+// 미국주식 차트 TR (분/일만 제공 — 틱은 usa06010이지만 분봉으로 갈음한다)
+const US_CHART_TR: Record<string, { trId: string; timeField: string }> = {
+  tick: { trId: 'usa06011', timeField: 'dt' },
+  min: { trId: 'usa06011', timeField: 'dt' },
+  day: { trId: 'usa06012', timeField: 'dt' },
+}
+
+// 미국주식 순위정보 (usa20910 = 전일대비 등락률상위 주식/업종)
+// 미국주식 순위정보
+// 주의: 요청 stex_tp는 '0:전체,1:NYSE,2:NASDAQ,3:AMEX'(국내 코드와 다르다),
+//       응답 배열 키는 TR마다 result_list / 개별 키로 갈린다.
+const US_RANKING_TR: Record<string, { trId: string; keys: string[]; params: Record<string, string> }> = {
+  changeRate: {
+    trId: 'usa20910',
+    keys: ['result_list', 'pred_pre_flu_rt_upper'],
+    params: { stex_tp: '0', inds_cd: '', inds_cls_tp: '0', sort_tp: '1', stk_tp: '0', stk_cnd: '0', pric_cnd: '0', trde_prica_cnd: '0', trde_qty_tp: '' },
+  },
+  volume: {
+    trId: 'usa20530',
+    keys: ['result_list', 'tdy_trde_qty_upper'],
+    params: { stex_tp: '0' },
+  },
+  tradeValue: {
+    trId: 'usa20540',
+    keys: ['result_list', 'tdy_trde_prica_upper'],
+    params: { stex_tp: '0' },
+  },
 }
 
 // 순위정보 TR별 필수 파라미터 (TR마다 요구 항목이 다르다)
@@ -71,6 +130,8 @@ export class KiwoomService {
   // 실시간 등록한 종목을 누적 추적한다. 매 등록마다 전체 목록을 다시 보내야
   // refresh='0'(기존 해지)으로 인해 이전 종목 시세가 끊기지 않는다.
   private registeredRealtimeCodes: Set<string> = new Set()
+  // 미국주식 티커 → 거래소(ND/NY/NA) 캐시. 거래소를 틀리면 시세·주문이 거부된다.
+  private usExchangeCache: Map<string, UsExchange> = new Map()
   // TR별 마지막 호출 시각과 큐. 모의투자는 ka10080 같은 TR의 유량이 1(초당 1회)이라
   // 같은 TR의 병렬 호출을 직렬화해야 429가 나지 않는다. 다른 TR은 서로 막지 않는다.
   private trLastCall: Map<string, number> = new Map()
@@ -86,6 +147,13 @@ export class KiwoomService {
     // 계좌 계열(kt00001/kt00018/kt00007/ka00001)은 문서상 초당 1회
     if (trId.startsWith('kt') || trId === 'ka00001') {
       return 1100
+    }
+    // 미국주식 시세·차트는 초당 5회(피크 3회), 종목리스트(usa10099)는 분당 5회로 매우 빡빡하다
+    if (trId === 'usa10099') {
+      return 12000
+    }
+    if (trId.startsWith('usa') || trId.startsWith('ust')) {
+      return isMock ? 400 : 250
     }
     return isMock ? 400 : 220
   }
@@ -137,9 +205,15 @@ export class KiwoomService {
     return this.config?.appkey?.trim() || null
   }
 
-  /** 어떤 계좌(host+appkey)에 실제로 연결돼 있는지 식별자 (미연결이면 null) */
+  /**
+   * 어떤 계좌(host+appkey)에 연결돼 있는지 식별자 (미연결이면 null)
+   *
+   * config만 보고 판단한다. connected 플래그를 조건에 넣으면
+   * WebSocket이 R10001로 끊긴 세션이 중복 검사에서 빠져
+   * 같은 앱키로 두 번째 연결이 통과해 핑퐁이 시작된다.
+   */
   identity(): string | null {
-    if (!this.config || !this.connected) return null
+    if (!this.config?.appkey) return null
     return `${this.config.host}::${this.config.appkey.trim()}`
   }
 
@@ -412,6 +486,288 @@ export class KiwoomService {
     return results
   }
 
+  // ───────────────────────────── 미국주식 ─────────────────────────────
+
+  /** 거래소 조회 (usa10099 종목리스트를 한 번 받아 티커→거래소 맵을 만든다) */
+  private async loadUsExchangeMap(): Promise<void> {
+    if (this.usExchangeCache.size > 0) return
+
+    try {
+      const data = await this.request('/api/us/stkinfo', 'usa10099', { stex_tp: '%' })
+      const rows: any[] = data?.list || []
+      for (const row of rows) {
+        const ticker = String(row.stk_cd || '').trim().toUpperCase()
+        const exchange = String(row.stex_tp || '').trim().toUpperCase() as UsExchange
+        if (ticker && (US_EXCHANGES as readonly string[]).includes(exchange)) {
+          this.usExchangeCache.set(ticker, exchange)
+        }
+      }
+      console.log(`[미국주식] 거래소 맵 로드: ${this.usExchangeCache.size}종목`)
+    } catch (error: any) {
+      console.error('[미국주식] 거래소 맵 로드 실패:', error.message)
+    }
+  }
+
+  /**
+   * 티커의 거래소코드를 구한다 (ND/NY/NA).
+   * 종목리스트에 없으면 ND→NY→NA 순으로 시세를 찔러보고 성공한 거래소를 기억한다.
+   */
+  async resolveUsExchange(code: string): Promise<UsExchange> {
+    const ticker = String(code || '').trim().toUpperCase()
+    const cached = this.usExchangeCache.get(ticker)
+    if (cached) return cached
+
+    await this.loadUsExchangeMap()
+    const found = this.usExchangeCache.get(ticker)
+    if (found) return found
+
+    for (const exchange of US_EXCHANGES) {
+      try {
+        const data = await this.request('/api/us/mrkcond', 'usa20100', { stex_tp: exchange, stk_cd: ticker })
+        if (data && Math.abs(this.num(data.cur_prc)) > 0) {
+          this.usExchangeCache.set(ticker, exchange)
+          return exchange
+        }
+      } catch {
+        // 다음 거래소 시도
+      }
+    }
+
+    throw new Error(`미국주식 거래소를 찾을 수 없습니다: ${ticker} (NASDAQ/NYSE/AMEX 확인 필요)`)
+  }
+
+  /** 미국주식 현재가 (usa20100) */
+  async getUsCurrentPrice(code: string, exchange?: UsExchange): Promise<any> {
+    const ticker = String(code || '').trim().toUpperCase()
+    const stexTp = exchange || (await this.resolveUsExchange(ticker))
+    const data = await this.request('/api/us/mrkcond', 'usa20100', { stex_tp: stexTp, stk_cd: ticker })
+
+    return {
+      code: data.stk_cd || ticker,
+      name: data.stk_nm || '',
+      price: Math.abs(this.num(data.cur_prc)),
+      change: this.num(data.pred_pre),
+      changePercent: this.num(data.flu_rt),
+      volume: this.num(data.acc_trde_qty),
+      exchange: stexTp,
+      currency: 'USD',
+      시가: Math.abs(this.num(data.open_pric)),
+      고가: Math.abs(this.num(data.high_pric)),
+      저가: Math.abs(this.num(data.low_pric)),
+      전일종가: Math.abs(this.num(data.base_close_pric)),
+    }
+  }
+
+  /** 미국주식 여러 종목 현재가 (배치 API가 없어 순차 조회 — TR 큐가 간격을 보장) */
+  async getUsMultipleCurrentPrices(codes: string[]): Promise<any[]> {
+    const results: any[] = []
+    for (const code of codes) {
+      const price = await this.getUsCurrentPrice(code).catch(() => null)
+      if (price && price.price > 0) results.push(price)
+    }
+    return results
+  }
+
+  /** 미국주식 차트 (usa06011 분 / usa06012 일) */
+  async getUsCandleData(code: string, period: string = 'min', start: string = ''): Promise<any[]> {
+    const ticker = String(code || '').trim().toUpperCase()
+    const stexTp = await this.resolveUsExchange(ticker)
+    const kind = period === 'day' ? 'day' : 'min'
+    const spec = US_CHART_TR[kind]
+
+    const body: any = {
+      stex_tp: stexTp,
+      stk_cd: ticker,
+      upd_stkpc_tp: '1',
+      exrt_appl_tp: '0',
+    }
+    const startDt = String(start || '').replace(/[^0-9]/g, '').slice(0, 8)
+    if (startDt) body.strt_dt = startDt
+
+    const data = await this.request('/api/us/chart', spec.trId, body)
+    const rows: any[] = data?.result_list || []
+
+    return rows
+      .map((item: any) => {
+        const close = Math.abs(this.num(item.cur_prc))
+        const predPre = this.num(item.pred_pre)
+        return {
+          일자: String(item[spec.timeField] || ''),
+          시가: Math.abs(this.num(item.open_pric)),
+          고가: Math.abs(this.num(item.high_pric)),
+          저가: Math.abs(this.num(item.low_pric)),
+          종가: close,
+          거래량: this.num(item.acc_trde_qty),
+          전일종가: predPre !== 0 ? Math.abs(close - predPre) : 0,
+        }
+      })
+      .filter((c) => c.일자 && c.종가 > 0)
+  }
+
+  /** 미국주식 잔고 (ust21070) — 원화 환산 합계도 함께 제공된다 */
+  async getUsBalance(): Promise<any> {
+    const data = await this.request('/api/us/acnt', 'ust21070', { stex_tp: '', stk_cd: '' })
+    const rows: any[] = data?.result_list || []
+
+    const holdings = rows
+      .map((row: any) => {
+        const code = String(row.stk_cd || '').trim().toUpperCase()
+        const quantity = this.num(row.poss_qty)
+        if (!code || quantity <= 0) return null
+
+        const purchasePrice = this.num(row.frgn_stk_book_uv)
+        const currentPrice = this.num(row.now_pric)
+        return {
+          code,
+          name: row.frgn_stk_nm || code,
+          quantity,
+          sellableQuantity: this.num(row.sell_alowq),
+          purchasePrice,
+          avgPrice: purchasePrice,
+          currentPrice,
+          evaluation: this.num(row.evlt_amt),
+          profit: this.num(row.pl_amt),
+          profitPercent: this.num(row.pl_rt),
+          exchange: this.usExchangeCache.get(code) || '',
+          currency: row.crnc_code || 'USD',
+        }
+      })
+      .filter(Boolean)
+
+    return {
+      stocks: holdings,
+      totalPurchase: this.num(data.tot_prch_amt),
+      totalStockValue: this.num(data.tot_evlt_amt),
+      totalAsset: this.num(data.tot_evlt_amt),
+      totalProfit: this.num(data.tot_pl_amt),
+      totalProfitRate: this.num(data.tot_pl_rt),
+      // 원화 환산 합계 (있으면 화면에서 원화로 표시)
+      totalPurchaseKrw: this.num(data.tot_prch_amt_krw),
+      totalStockValueKrw: this.num(data.tot_evlt_amt_krw),
+      totalProfitKrw: this.num(data.tot_pl_amt_krw),
+      currency: data.crnc_code || 'USD',
+    }
+  }
+
+  /** 미국주식 주문 (ust20000 매수 / ust20001 매도) */
+  async placeUsOrder(order: OrderRequest, exchange?: UsExchange): Promise<any> {
+    const ticker = String(order.code || '').trim().toUpperCase()
+    if (!isUsTicker(ticker)) {
+      throw new Error(`미국주식 티커 형식이 아닙니다: ${ticker}`)
+    }
+
+    const quantity = Math.floor(Number(order.quantity))
+    if (!quantity || quantity <= 0) {
+      throw new Error('주문 수량은 1 이상이어야 합니다')
+    }
+
+    const stexTp = exchange || (await this.resolveUsExchange(ticker))
+    const isLimit = order.order_option === '00'
+    const price = Number(order.price) || 0
+    if (isLimit && price <= 0) {
+      throw new Error('지정가 주문 시 주문 가격이 필요합니다')
+    }
+
+    const trId = order.order_type === 'buy' ? 'ust20000' : 'ust20001'
+    // 미국주식 매매구분: 00 지정가, 03 시장가 (국내의 '0'/'3'과 다르다)
+    const body = {
+      stex_tp: stexTp,
+      stk_cd: ticker,
+      ord_qty: String(quantity),
+      ord_uv: isLimit ? price.toFixed(4) : '',
+      trde_tp: isLimit ? '00' : '03',
+    }
+
+    console.log(`[미국주식 주문] ${trId} ${ticker}(${stexTp}) ${quantity}주 ${isLimit ? `지정가 $${price}` : '시장가'}`)
+
+    try {
+      const data = await this.request('/api/us/ordr', trId, body)
+      const orderNumber = String(data?.ord_no || '')
+      if (!orderNumber) {
+        throw new Error(data?.return_msg || '주문번호를 받지 못했습니다')
+      }
+
+      return {
+        orderNumber,
+        orderTime: new Date().toLocaleTimeString('ko-KR'),
+        success: true,
+        message: data?.return_msg || '주문이 접수되었습니다',
+        exchange: stexTp,
+      }
+    } catch (error: any) {
+      const message = error.message || '미국주식 주문 전송 실패'
+      console.error(`[미국주식 주문] 실패 - ${ticker}: ${message}`)
+
+      const wrapped: any = new Error(message)
+      wrapped.returnCode = error.return_code
+      wrapped.stockCode = ticker
+      wrapped.response = error.response
+      wrapped.isRateLimit = error.isRateLimit
+      throw wrapped
+    }
+  }
+
+  /** 미국주식 종목 리스트 (usa10099) */
+  async getUsStockList(exchange: string = '%'): Promise<any[]> {
+    const data = await this.request('/api/us/stkinfo', 'usa10099', { stex_tp: exchange })
+    const rows: any[] = data?.list || []
+
+    return rows.map((row: any) => {
+      const ticker = String(row.stk_cd || '').trim().toUpperCase()
+      const stexTp = String(row.stex_tp || '').trim().toUpperCase() as UsExchange
+      if (ticker && (US_EXCHANGES as readonly string[]).includes(stexTp)) {
+        this.usExchangeCache.set(ticker, stexTp)
+      }
+      return {
+        code: ticker,
+        name: row.stk_nm || ticker,
+        englishName: row.stk_enm || '',
+        exchange: stexTp,
+        market: row.mkgb || '',
+        sector: row.upgb || '',
+        isEtf: row.isEtf === 'Y',
+      }
+    }).filter((s: any) => s.code)
+  }
+
+  /** 미국주식 순위정보 (usa20910 등락률 / usa20530 거래량 / usa20540 거래대금) */
+  async getUsRankingInfo(kind: keyof typeof US_RANKING_TR = 'changeRate'): Promise<any[]> {
+    const spec = US_RANKING_TR[kind]
+    if (!spec) throw new Error(`지원하지 않는 미국주식 순위입니다: ${kind}`)
+
+    const data = await this.request('/api/us/rkinfo', spec.trId, spec.params)
+    // 응답 배열 키가 TR·버전마다 다르므로 후보 키를 순서대로 확인한다
+    let rows: any[] = []
+    for (const key of spec.keys) {
+      if (Array.isArray(data?.[key])) {
+        rows = data[key]
+        break
+      }
+    }
+    if (rows.length === 0) {
+      // 마지막 수단: 응답에서 첫 번째 배열을 사용
+      const found = Object.values(data || {}).find((v) => Array.isArray(v))
+      if (Array.isArray(found)) rows = found as any[]
+    }
+
+    return rows.map((row: any) => {
+      const code = String(row.stk_cd || '').trim().toUpperCase()
+      const stexTp = String(row.stex_tp || '').trim().toUpperCase() as UsExchange
+      if (code && (US_EXCHANGES as readonly string[]).includes(stexTp)) {
+        this.usExchangeCache.set(code, stexTp)
+      }
+      return {
+        code,
+        name: row.stk_nm || code,
+        price: Math.abs(this.num(row.cur_prc)),
+        change: this.num(row.pred_pre),
+        changePercent: this.num(row.flu_rt),
+        volume: this.num(row.trde_qty || row.acc_trde_qty),
+        exchange: stexTp,
+      }
+    }).filter((s: any) => s.code && s.price > 0)
+  }
+
   /**
    * 차트 데이터 조회
    * @param period 'day' | 'tick' | 'min' | '3' | '5' | '15' | '30' | '45' | '60'
@@ -443,14 +799,20 @@ export class KiwoomService {
     // 키움은 최신 봉을 앞에 준다. 전략 함수들이 candles[0]을 최신 봉으로 쓰므로 이 순서를 유지한다.
     // 차트 렌더링 쪽에서만 reverse()로 과거→최신으로 뒤집는다.
     return rows
-      .map((item: any) => ({
-        일자: String(item[spec.timeField] || ''),
-        시가: Math.abs(this.num(item.open_pric)),
-        고가: Math.abs(this.num(item.high_pric)),
-        저가: Math.abs(this.num(item.low_pric)),
-        종가: Math.abs(this.num(item.cur_prc)),
-        거래량: this.num(item.trde_qty),
-      }))
+      .map((item: any) => {
+        const close = Math.abs(this.num(item.cur_prc))
+        // 분봉은 pred_pre(전일대비)로 전일종가를 역산한다 (툴팁 등락률 계산용)
+        const predPre = this.num(item.pred_pre)
+        return {
+          일자: String(item[spec.timeField] || ''),
+          시가: Math.abs(this.num(item.open_pric)),
+          고가: Math.abs(this.num(item.high_pric)),
+          저가: Math.abs(this.num(item.low_pric)),
+          종가: close,
+          거래량: this.num(item.trde_qty),
+          전일종가: predPre !== 0 ? Math.abs(close - predPre) : 0,
+        }
+      })
       .filter((candle) => candle.일자 && candle.종가 > 0)
   }
 
@@ -982,6 +1344,19 @@ export class KiwoomService {
       }
     }
     throw lastError
+  }
+
+  /** 중복 접속(R10001)으로 밀려났는지 */
+  isWebSocketDisplaced(): boolean {
+    return this.webSocketService?.isDisplaced() || false
+  }
+
+  /** 실시간 스트림이 중복 접속으로 끊겼을 때 알림을 받을 콜백 */
+  onWebSocketDisplaced(callback: (message: string) => void): void {
+    if (!this.webSocketService) {
+      this.webSocketService = new KiwoomWebSocketService()
+    }
+    this.webSocketService.onDisplaced(callback)
   }
 
   /** 실시간 시세 등록 (0B 주식체결, 100종목/그룹) */

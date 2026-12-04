@@ -113,6 +113,12 @@ router.get('/balance', async (req: Request, res: Response) => {
     const accountNo = req.query.accountNo as string
     const accountProductCode = req.query.accountProductCode as string || '01'
 
+    // market=US 이면 미국주식 잔고(ust21070)를 반환한다 (합계·원화환산 포함)
+    if (String(req.query.market || '').toUpperCase() === 'US') {
+      const usBalance = await kiwoomService.getUsBalance()
+      return res.json(usBalance)
+    }
+
     const balance = await kiwoomService.getBalance()
 
     // 에러가 있는 경우 에러 정보 포함 (200 OK로 반환하여 클라이언트에서 처리)

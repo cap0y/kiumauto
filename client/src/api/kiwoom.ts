@@ -31,6 +31,8 @@ export interface OrderRequest {
   order_option: string
   accountNo?: string
   accountProductCode?: string
+  market?: 'KR' | 'US' // 미국주식이면 'US'
+  exchange?: string // ND/NY/NA (미국주식 거래소, 생략 시 서버가 판별)
 }
 
 export const kiwoomApi = {
@@ -69,9 +71,9 @@ export const kiwoomApi = {
   },
 
   // 차트 데이터
-  getCandle: async (code: string, period: string = 'min', start: string = '', end: string = '') => {
+  getCandle: async (code: string, period: string = 'min', start: string = '', end: string = '', market?: string) => {
     const response = await apiClient.get(`/stocks/${code}/candle`, {
-      params: { period, start, end }
+      params: { period, start, end, ...(market ? { market } : {}) }
     })
     return response.data.candles || []
   },
@@ -101,11 +103,12 @@ export const kiwoomApi = {
 
   // 보유 종목 + 서버 합계 (총매입금액/총평가금액/손익/수익률)
   // 합계를 잃어버리면 클라이언트가 추정치로 계산해 값이 흔들린다.
-  getBalanceSummary: async (accountNo?: string, accountProductCode?: string) => {
+  getBalanceSummary: async (accountNo?: string, accountProductCode?: string, market?: string) => {
     const response = await apiClient.get('/accounts/balance', {
       params: {
         accountNo: accountNo || '',
         accountProductCode: accountProductCode || '01',
+        ...(market ? { market } : {}),
       }
     })
     return response.data
@@ -150,16 +153,27 @@ export const kiwoomApi = {
   },
 
   // 조건식 검색 실행 (웹 기반)
-  searchCondition: async (conditions: any[]) => {
+  searchCondition: async (conditions: any[], market?: string) => {
     const response = await apiClient.post('/conditions/search', {
       conditions,
+      ...(market ? { market } : {}),
     })
     return response.data
   },
 
   // 실시간 급등주 조회
-  getSurgeStocks: async () => {
-    const response = await apiClient.get('/conditions/surge')
+  getSurgeStocks: async (market?: string) => {
+    const response = await apiClient.get('/conditions/surge', {
+      params: market ? { market } : {},
+    })
+    return response.data
+  },
+
+  // 미국주식 순위정보 (changeRate | volume | tradeValue)
+  getUsRanking: async (kind: string = 'changeRate') => {
+    const response = await apiClient.get('/conditions/us/ranking', {
+      params: { kind },
+    })
     return response.data
   },
 
@@ -191,9 +205,10 @@ export const kiwoomApi = {
   },
 
   // 여러 종목의 현재가 일괄 조회
-  getMultipleStockPrices: async (codes: string[]) => {
+  getMultipleStockPrices: async (codes: string[], market?: string) => {
     const response = await apiClient.post('/stocks/prices/batch', {
-      codes
+      codes,
+      ...(market ? { market } : {}),
     })
     return response.data.prices || []
   },

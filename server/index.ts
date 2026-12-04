@@ -360,20 +360,23 @@ const start = async () => {
     console.error('[시작] 상태 저장소 초기화 실패:', error.message)
   }
 
+  // 세션 생성 훅은 listen 전에 등록해야 한다.
+  // listen 콜백에서 등록하면 그 사이 들어온 요청이 만든 세션에는
+  // 실시간 스트림이 붙지 않아 시세가 조용히 오지 않는다.
+  kiwoomRegistry.setOnCreate(onSessionCreated)
+  kiwoomRegistry.setOnRemove((sessionKey) => {
+    const timer = autoCancelTimers.get(sessionKey)
+    if (timer) {
+      clearInterval(timer)
+      autoCancelTimers.delete(sessionKey)
+    }
+  })
+
   // Railway는 0.0.0.0 바인딩이 필요하다 (기본 localhost면 헬스체크가 실패한다)
   server.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`서버가 포트 ${PORT}에서 실행 중입니다`)
     console.log(`환경: ${process.env.NODE_ENV || 'development'}`)
     console.log(`키 저장소: ${keyService.describeStore()}`)
-    // 세션 생성 훅 등록 (순환 참조를 피하려고 레지스트리에 주입)
-    kiwoomRegistry.setOnCreate(onSessionCreated)
-    kiwoomRegistry.setOnRemove((sessionKey) => {
-      const timer = autoCancelTimers.get(sessionKey)
-      if (timer) {
-        clearInterval(timer)
-        autoCancelTimers.delete(sessionKey)
-      }
-    })
   })
 }
 

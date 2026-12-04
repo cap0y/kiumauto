@@ -95,6 +95,8 @@ router.get('/status', (req: Request, res: Response) => {
     success: true,
     connected: kiwoomService.isConnected(),
     webSocketConnected: kiwoomService.isWebSocketConnected(),
+    // 중복 접속(R10001)으로 실시간이 끊긴 상태인지 — 클라이언트가 안내를 띄운다
+    webSocketDisplaced: kiwoomService.isWebSocketDisplaced(),
     // 이 세션만의 상태 (다른 사용자 연결 여부는 노출하지 않는다)
     timestamp: new Date().toISOString(),
   })

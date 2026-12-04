@@ -4,7 +4,7 @@ import { kiwoomApi } from '../api/kiwoom'
 import apiClient, { authHeaders } from '../api/client'
 import { useKiwoomStore } from '../store/useKiwoomStore'
 import { useThemeStore } from '../store/useThemeStore'
-import { hmsToSec, secInRange, pad2, stepSellTier } from '../utils/tradingTime'
+import { hmsToSec, secInRange, pad2, stepSellTier, MARKET_TIME_PRESETS } from '../utils/tradingTime'
 import toast from 'react-hot-toast'
 import {
   LineChart,
@@ -16,7 +16,14 @@ import {
   ResponsiveContainer,
   ComposedChart,
   Bar,
+  Customized,
 } from 'recharts'
+
+/** 통화 표기: 미국주식은 USD, 국내는 원 */
+const fmtMoneyByMarket = (value: number | undefined | null, market?: 'KR' | 'US') =>
+  market === 'US'
+    ? `$${(Number(value) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+    : `${(Number(value) || 0).toLocaleString()}원`
 
 // 타입 선언 (process.env 및 NodeJS 타입 지원)
 declare namespace NodeJS {
@@ -63,6 +70,9 @@ interface DetectedStock {
   isBollingerBuy?: boolean // 볼린저 밴드 매수 여부
   isBreakoutBuy?: boolean // 돌파 매수 여부
   isPatternBuy?: boolean // 패턴 매수 여부
+  market?: 'KR' | 'US' // 시장 구분 (해외주식 자동매매 지원)
+  exchange?: string // 미국주식 거래소 (ND/NY/NA)
+  currency?: string // 통화 (KRW/USD)
 }
 
 interface HoldingStock {
@@ -77,6 +87,9 @@ interface HoldingStock {
   profit: number
   profitPercent: number
   maxProfitPercent: number
+  exchange?: string // 미국주식 거래소 (ND/NY/NA)
+  market?: 'KR' | 'US'
+  currency?: string
 }
 
 interface OrderLog {
@@ -254,19 +267,20 @@ const Hms = ({ h, m, s, onH, onM, onS, theme, disabled = false }: {
 )
 
 // 차트 컴포넌트
-const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }: { 
+const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true, market }: { 
   code: string, 
   period: string, 
   isConnected: boolean,
   stockInfo?: DetectedStock | null,
-  isSelected?: boolean // 선택된 종목인지 여부
+  isSelected?: boolean, // 선택된 종목인지 여부
+  market?: 'KR' | 'US' // 해외주식이면 'US'
 }) => {
   const { connected } = useKiwoomStore() // 연결 상태 직접 확인
   const { theme } = useThemeStore() // 테마 상태 가져오기
   
   const { data: candles = [], isLoading, error } = useQuery(
-    ['candle', code, period],
-    () => kiwoomApi.getCandle(code, period),
+    ['candle', code, period, market],
+    () => kiwoomApi.getCandle(code, period, '', '', market),
     {
       enabled: (isConnected || connected) && !!code && isSelected, // 선택한 종목에 대해서만 조회
       refetchInterval: isSelected ? 3000 : false, // 3초마다 갱신 (실시간에 가깝게)
@@ -466,6 +480,7 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }:
       const low = parseFloat(candle.저가 || candle.low || '0') || 0
       const close = parseFloat(candle.종가 || candle.close || '0') || 0
       const volume = parseFloat(candle.거래량 || candle.volume || '0') || 0
+      const prevClose = parseFloat(candle.전일종가 || candle.prevClose || '0') || 0
       
       // 유효한 데이터만 반환
       if (!time || (open === 0 && high === 0 && low === 0 && close === 0)) {
@@ -479,6 +494,7 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }:
         low,
         close,
         volume,
+        prevClose,
       }
     })
     .filter((item: any) => item !== null) // null 제거
@@ -560,6 +576,67 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }:
     yAxisMax = 1000
   }
 
+  // 시가/고가/저가/종가를 캔들로 그린다 (recharts에 캔들이 없어 직접 렌더).
+  // 축의 scale을 그대로 써서 Y축 범위·줌과 항상 일치시킨다.
+  const renderCandles = (props: any) => {
+    const xAxis = props.xAxisMap && props.xAxisMap[0]
+    const yAxisMap = props.yAxisMap || {}
+    const yAxis = yAxisMap.price || yAxisMap[Object.keys(yAxisMap)[0]]
+    const rows: any[] = props.data || []
+    if (!xAxis?.scale || !yAxis?.scale) return null
+
+    const band = typeof xAxis.scale.bandwidth === 'function' ? xAxis.scale.bandwidth() : 0
+    // band가 0이면(포인트 scale) 이웃 간격으로 폭을 추정한다
+    let spacing = band
+    if (!(spacing > 0) && rows.length > 1) {
+      const first = xAxis.scale(rows[0].time)
+      const second = xAxis.scale(rows[1].time)
+      if (typeof first === 'number' && typeof second === 'number') {
+        spacing = Math.abs(second - first)
+      }
+    }
+    const bodyW = Math.max(1, Math.min(spacing > 0 ? spacing * 0.7 : 3, 10))
+
+    return (
+      <g>
+        {rows.map((d: any, i: number) => {
+          const raw = xAxis.scale(d.time)
+          if (raw === undefined || raw === null || Number.isNaN(raw)) return null
+          const cx = raw + band / 2
+
+          const yHigh = yAxis.scale(d.high)
+          const yLow = yAxis.scale(d.low)
+          const yOpen = yAxis.scale(d.open)
+          const yClose = yAxis.scale(d.close)
+          if ([yHigh, yLow, yOpen, yClose].some((v) => v === undefined || Number.isNaN(v))) return null
+
+          // 국내 관례: 상승 빨강, 하락 파랑
+          const up = d.close >= d.open
+          const color = up ? '#ef4444' : '#3b82f6'
+          const bodyTop = Math.min(yOpen, yClose)
+          const bodyH = Math.max(1, Math.abs(yClose - yOpen))
+
+          return (
+            <g key={`${d.time}-${i}`}>
+              {/* 꼬리 (고가~저가) */}
+              <line x1={cx} x2={cx} y1={yHigh} y2={yLow} stroke={color} strokeWidth={1} />
+              {/* 몸통 (시가~종가) */}
+              <rect
+                x={cx - bodyW / 2}
+                y={bodyTop}
+                width={bodyW}
+                height={bodyH}
+                fill={up ? color : color}
+                stroke={color}
+                strokeWidth={1}
+              />
+            </g>
+          )
+        })}
+      </g>
+    )
+  }
+
   return (
     <div style={{ width: '100%', height: '300px', backgroundColor: theme === 'dark' ? '#1f2937' : 'transparent' }}>
       <ResponsiveContainer width="100%" height="100%">
@@ -592,6 +669,7 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }:
             }}
           />
           <Tooltip 
+            cursor={{ stroke: theme === 'dark' ? '#6b7280' : '#9ca3af', strokeDasharray: '3 3' }}
             contentStyle={{
               backgroundColor: theme === 'dark' ? '#374151' : '#ffffff',
               border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db',
@@ -600,21 +678,48 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }:
               fontSize: '11px',
               padding: '4px 8px'
             }}
-            formatter={(value: any, name: string) => {
-              if (name === 'volume') {
-                return [value.toLocaleString(), '거래량']
-              }
-              return [value.toLocaleString(), name]
-            }}
-            labelFormatter={(label) => `시간: ${label}`}
-            labelStyle={{ 
-              color: theme === 'dark' ? '#f3f4f6' : '#111827',
-              fontSize: '11px',
-              marginBottom: '2px'
-            }}
-            itemStyle={{
-              padding: '1px 0',
-              fontSize: '11px'
+            content={(props: any) => {
+              const row = props?.payload?.[0]?.payload
+              if (!row) return null
+              const prevClose = row.prevClose ?? row.open
+              const rate = prevClose > 0 ? ((row.close - prevClose) / prevClose) * 100 : 0
+              const label =
+                period === 'day'
+                  ? `${row.time.substring(0, 4)}-${row.time.substring(4, 6)}-${row.time.substring(6, 8)}`
+                  : `${row.time.substring(8, 10)}:${row.time.substring(10, 12)}`
+              const line = (name: string, value: number) => (
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                  <span>{name}</span>
+                  <span style={{ fontWeight: name === '종가' ? 700 : 400 }}>{fmtMoneyByMarket(value, market)}</span>
+                </div>
+              )
+              return (
+                <div style={{
+                  backgroundColor: theme === 'dark' ? '#374151' : '#ffffff',
+                  border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db',
+                  borderRadius: '6px',
+                  color: theme === 'dark' ? '#f3f4f6' : '#111827',
+                  fontSize: '11px',
+                  padding: '4px 8px',
+                  minWidth: '128px'
+                }}>
+                  <div style={{ marginBottom: '2px', fontWeight: 600 }}>{label}</div>
+                  {line('시가', row.open)}
+                  {line('고가', row.high)}
+                  {line('저가', row.low)}
+                  {line('종가', row.close)}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                    <span>등락률</span>
+                    <span style={{ color: rate > 0 ? '#ef4444' : rate < 0 ? '#3b82f6' : 'inherit', fontWeight: 700 }}>
+                      {rate > 0 ? '+' : ''}{rate.toFixed(2)}%
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                    <span>거래량</span>
+                    <span>{row.volume.toLocaleString()}</span>
+                  </div>
+                </div>
+              )
             }}
           />
           <Bar 
@@ -624,35 +729,8 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true }:
             opacity={0.3}
             name="거래량"
           />
-          <Line 
-            yAxisId="price"
-            type="monotone" 
-            dataKey="close" 
-            stroke="#3b82f6" 
-            strokeWidth={2}
-            dot={false}
-            name="종가"
-          />
-          <Line 
-            yAxisId="price"
-            type="monotone" 
-            dataKey="high" 
-            stroke="#22c55e" 
-            strokeWidth={1}
-            dot={false}
-            strokeDasharray="2 2"
-            name="고가"
-          />
-          <Line 
-            yAxisId="price"
-            type="monotone" 
-            dataKey="low" 
-            stroke="#ef4444" 
-            strokeWidth={1}
-            dot={false}
-            strokeDasharray="2 2"
-            name="저가"
-          />
+          {/* 시가/고가/저가/종가 캔들 */}
+          <Customized component={renderCandles} />
         </ComposedChart>
       </ResponsiveContainer>
     </div>
@@ -708,16 +786,30 @@ const calcSellableQuantity = (
  * 매도 주문 가격/옵션 결정
  * 지정가 매도는 상한가처럼 매도 호가가 얇은 종목에서도 체결된다.
  * 시장가는 유동성이 낮으면 '접수' 상태로 남아 물량을 잠그므로 지정가를 우선 고려한다.
+ * 미국주식은 소수점 가격(2자리)을 쓰므로 원화처럼 버림하면 안 된다.
  */
 const resolveSellOrderPrice = (
   currentPrice: number,
   sellType: 'market' | 'limit',
-  offset = 0
+  offset = 0,
+  market: 'KR' | 'US' = 'KR'
 ): { price: number; order_option: '00' | '03' } => {
   if (sellType !== 'limit' || !(currentPrice > 0)) {
     return { price: 0, order_option: '03' }
   }
-  return { price: Math.max(1, Math.floor(currentPrice + offset)), order_option: '00' }
+  const raw = currentPrice + offset
+  if (market === 'US') {
+    return { price: Math.max(0.01, Math.floor(raw * 100) / 100), order_option: '00' }
+  }
+  return { price: Math.max(1, Math.floor(raw)), order_option: '00' }
+}
+
+/** 주문 가능한 종목코드인지 검사한다.
+ *  국내는 6자리 숫자, 미국주식은 티커(AAPL, BRK.B 등)를 허용한다. */
+const isValidOrderCode = (code: string, market: 'KR' | 'US' = 'KR'): boolean => {
+  const value = String(code || '').trim().toUpperCase()
+  if (market === 'US') return /^[A-Z][A-Z0-9.\-]{0,11}$/.test(value)
+  return /^\d{6}$/.test(value)
 }
 
 /** 미체결로 간주하는 주문 상태
@@ -790,6 +882,8 @@ const AutoTrading = () => {
   const [licenseKey, setLicenseKey] = useState<string>('') // 발급된 키
   const [keyInfo, setKeyInfo] = useState<{ expiresAt?: string; remainingDays?: number } | null>(null) // 키 정보
   const [apiMode, setApiMode] = useState<'real' | 'virtual'>('virtual') // 실전/모의투자
+  // 국내/해외 시장 선택. 해외는 키움 REST 기준 미국주식(NASDAQ/NYSE/AMEX)만 지원한다.
+  const [market, setMarket] = useState<'KR' | 'US'>('KR')
   const [isConnecting, setIsConnecting] = useState(false)
   const [isConnected, setIsConnected] = useState(false)
   const [showLoginModal, setShowLoginModal] = useState(false)
@@ -893,7 +987,7 @@ const AutoTrading = () => {
   const [dropSellEndSecond, setDropSellEndSecond] = useState<number>(0)
   // 시간대정지 (매수만 중단, 매도는 계속)
   const [pauseBuyEnabled, setPauseBuyEnabled] = useState<boolean>(true)
-  const [pauseStartHour, setPauseStartHour] = useState<number>(12)
+  const [pauseStartHour, setPauseStartHour] = useState<number>(10)
   const [pauseStartMinute, setPauseStartMinute] = useState<number>(0)
   const [pauseEndHour, setPauseEndHour] = useState<number>(14)
   const [pauseEndMinute, setPauseEndMinute] = useState<number>(0)
@@ -1375,7 +1469,7 @@ const AutoTrading = () => {
 
   // 계좌 잔고 조회
   const { data: balanceData, error: balanceError, refetch: refetchBalance } = useQuery(
-    ['balance', selectedAccount],
+    ['balance', selectedAccount, market],
     () => {
       if (!selectedAccount) return Promise.resolve([])
       
@@ -1383,7 +1477,7 @@ const AutoTrading = () => {
       const accountNo = accountParts[0] || selectedAccount
       const accountProductCode = accountParts[1] || '01'
       
-      return kiwoomApi.getBalanceSummary(accountNo, accountProductCode)
+      return kiwoomApi.getBalanceSummary(accountNo, accountProductCode, market)
     },
     {
       enabled: isConnected && !!selectedAccount,
@@ -1436,6 +1530,9 @@ const AutoTrading = () => {
             profit: stock.profit || stock.평가손익 || 0,
             profitPercent,
             maxProfitPercent: Math.max(prevMaxProfit.get(code) || 0, profitPercent),
+            exchange: stock.exchange || undefined,
+            market,
+            currency: stock.currency || (market === 'US' ? 'USD' : 'KRW'),
           }
         }
         if (Array.isArray(data)) {
@@ -2523,6 +2620,8 @@ const AutoTrading = () => {
             
             // 실시간 시세 데이터 수신
             if (message.type === 'realtime' && message.data?.trnm === 'REAL' && message.data?.data) {
+              // 실제 데이터가 오면 스트림이 살아 있음을 기록 (폴링 주기 판단용)
+              webSocketAliveRef.current = true
               message.data.data.forEach((item: any) => {
                 // 0B: 주식체결(시세), 00: 내 계좌 주문체결 — FID 의미가 다르다
                 if ((item.type === '00' || item.type === '0B') && item.values && item.item) {
@@ -3445,6 +3544,11 @@ const AutoTrading = () => {
   // (holdingStocksRef는 상단에서 선언했다)
   const orderedOrHoldingRef = useRef<Set<string>>(new Set())
   orderedOrHoldingRef.current = orderedOrHoldingStocks
+
+  // 키움 WebSocket 실시간 스트림이 살아 있는지.
+  // 계좌당 세션이 1개뿐이라 모바일/PC 동시 접속 시 한쪽이 끊긴다.
+  // 끊긴 동안에는 REST 폴링 주기를 앞당겨 등락률을 계속 갱신한다.
+  const webSocketAliveRef = useRef(true)
   
   useEffect(() => {
     if (!isConnected || !connected || detectedStocks.length === 0) {
@@ -3477,7 +3581,7 @@ const AutoTrading = () => {
         // 검색된 종목들의 최신 가격만 필요하므로 다종목 시세(ka10095)로 한 번에 조회한다.
         // 종목별 현재가(ka10001)를 반복하면 서버 TR 큐 간격 때문에 수십 초가 걸린다.
         const codes = detectedStocks.map(s => s.code)
-        const prices = await kiwoomApi.getMultipleStockPrices(codes)
+        const prices = await kiwoomApi.getMultipleStockPrices(codes, market)
 
         if (isMounted && prices.length > 0) {
           const priceMap = new Map<string, any>(prices.map((p: any) => [p.code, p]))
@@ -3532,23 +3636,29 @@ const AutoTrading = () => {
       }
     }
 
-    // 첫 실행은 조건검색 후 충분한 시간이 지난 후 (30초 후)
+    // 첫 실행은 조건검색 후 충분한 시간이 지난 후
     const timeoutId = window.setTimeout(() => {
       updateStocksFromChartData()
-      
-      // 이후 30초마다 차트 데이터로 갱신 (15초에서 30초로 증가)
-      intervalId = window.setInterval(() => {
-        if (isMounted) {
+
+      // 폴링 주기: WebSocket이 살아 있으면 30초(보조), 끊겼으면 5초(주 수단).
+      // 키움은 계좌당 WebSocket 세션이 1개뿐이라 모바일·PC 동시 접속 시 한쪽이 끊긴다.
+      // 그때도 REST 폴링으로 등락률이 계속 갱신되도록 주기를 앞당긴다.
+      const scheduleNext = () => {
+        const interval = webSocketAliveRef.current ? 30000 : 5000
+        intervalId = window.setTimeout(() => {
+          if (!isMounted) return
           updateStocksFromChartData()
-        }
-      }, 30000) // 30초마다
+          scheduleNext()
+        }, interval) as unknown as number
+      }
+      scheduleNext()
     }, 4000) // 첫 실행은 4초 후 (시가/고가 보강 대기)
 
     return () => {
       isMounted = false
       window.clearTimeout(timeoutId)
       if (intervalId) {
-        window.clearInterval(intervalId)
+        window.clearTimeout(intervalId)
       }
     }
   }, [isConnected, connected, detectedStocks.length])
@@ -3739,6 +3849,41 @@ const AutoTrading = () => {
     }
   }
 
+  /** 시장 선택 시 매매시간을 그 시장의 정규장 시간으로 맞춘다. */
+  const applyMarketTimePreset = (m: 'KR' | 'US') => {
+    const preset = MARKET_TIME_PRESETS[m]
+    if (!preset) return
+
+    setStartHour(preset.startHour)
+    setStartMinute(preset.startMinute)
+    setEndHour(preset.endHour)
+    setEndMinute(preset.endMinute)
+    setEndSecond(preset.endSecond)
+
+    setDropSellStartHour(preset.dropSellHour)
+    setDropSellStartMinute(preset.dropSellMinute)
+    setDropSellEndSecond(0)
+
+    if (preset.pause) {
+      setPauseBuyEnabled(true)
+      setPauseStartHour(preset.pause.startHour)
+      setPauseStartMinute(preset.pause.startMinute)
+      setPauseEndHour(preset.pause.endHour)
+      setPauseEndMinute(preset.pause.endMinute)
+    } else {
+      setPauseBuyEnabled(false)
+    }
+
+    // 장시작 급등주 감시 구간도 시장 시간에 맞춘다
+    setMarketOpenBuy(prev => ({
+      ...prev,
+      startHour: preset.openBuy.startHour,
+      startMinute: preset.openBuy.startMinute,
+      endHour: preset.openBuy.endHour,
+      endMinute: preset.openBuy.endMinute,
+    }))
+  }
+
   // 조건식 선택/해제
   const toggleCondition = (id: string) => {
     if (isRunning) {
@@ -3756,7 +3901,7 @@ const AutoTrading = () => {
   const enrichOpenHigh = async (codes: string[]) => {
     if (codes.length === 0) return
     try {
-      const prices = await kiwoomApi.getMultipleStockPrices(codes)
+      const prices = await kiwoomApi.getMultipleStockPrices(codes, market)
       if (!prices || prices.length === 0) return
       const map = new Map<string, any>(prices.map((p: any) => [p.code, p]))
       setDetectedStocks(prev => prev.map(s => {
@@ -3803,7 +3948,7 @@ const AutoTrading = () => {
     // 현재가/등락률을 채워야 매매 로직이 바로 동작한다
     let priceMap = new Map<string, any>()
     try {
-      const prices = await kiwoomApi.getMultipleStockPrices(picked.map(s => s.code))
+      const prices = await kiwoomApi.getMultipleStockPrices(picked.map(s => s.code), market)
       priceMap = new Map<string, any>((prices || []).map((p: any) => [p.code, p]))
     } catch {
       // 시세 조회 실패해도 종목은 추가한다 (이후 폴링에서 채워짐)
@@ -3893,8 +4038,8 @@ const AutoTrading = () => {
     try {
       addLog('조건식 검색 시작...', 'info')
       
-      // 웹 기반 조건식 검색 실행
-      const result = await kiwoomApi.searchCondition(conditions)
+      // 웹 기반 조건식 검색 실행 (market='US'면 미국주식 순위정보로 발굴)
+      const result = await kiwoomApi.searchCondition(conditions, market)
       
       if (result.success && result.stocks && result.stocks.length > 0) {
         // 검색된 종목 추가
@@ -3912,6 +4057,9 @@ const AutoTrading = () => {
           detectedTime: new Date().toLocaleTimeString(),
           startPrice: stock.price, // 자동매매 시작 시점의 가격 저장
           detectedChangePercent: stock.changeRate, // 조건 감지 시점의 등락률 저장 (매수 조건 비교용)
+          market,
+          exchange: stock.exchange,
+          currency: market === 'US' ? 'USD' : 'KRW',
         }))
         
         applyConditionResults(newStocks)
@@ -3959,7 +4107,7 @@ const AutoTrading = () => {
   // 분봉 데이터 가져오기
   const getCandleData = async (code: string): Promise<CandleData[]> => {
     try {
-      const candles = await kiwoomApi.getCandle(code, 'min')
+      const candles = await kiwoomApi.getCandle(code, 'min', '', '', market)
       if (!candles || candles.length === 0) {
         return []
       }
@@ -4772,8 +4920,10 @@ const AutoTrading = () => {
     const 시간외시작시각 = (startHour - 1) * 60 + 30 // 시작 1시간 전
     const 장시작시각 = marketOpenBuy.startHour * 60 + marketOpenBuy.startMinute
     const 급등주매수종료시각 = marketOpenBuy.endHour * 60 + marketOpenBuy.endMinute
-    const 장마감시작시각 = 15 * 60 + 10 // 장마감 시작 시간 (15:10)
-    const 장마감시각 = 15 * 60 + 20 // 장마감 종료 시간 (15:20)
+    // 장마감 배팅 구간: 시장별 마감 시각 기준 (국내 15:10~15:20, 미국 04:40~05:00)
+    const 장마감기준시각 = market === 'US' ? 5 * 60 : 15 * 60 + 20
+    const 장마감시작시각 = 장마감기준시각 - 10
+    const 장마감시각 = 장마감기준시각
     
     const 시간외거래중 = currentTime >= 시간외시작시각 && currentTime < 장시작시각
     const 장시작직후 = currentTime >= 장시작시각 && currentTime < 급등주매수종료시각
@@ -5023,7 +5173,7 @@ const AutoTrading = () => {
         console.log('[자동매매] 활성화된 조건식이 없습니다')
         // 조건식이 없어도 기존 detectedStocks에 대해 매수 조건 확인은 계속 진행
       } else {
-        const result = await kiwoomApi.searchCondition(enabledConditions)
+        const result = await kiwoomApi.searchCondition(enabledConditions, market)
         
         if (result.success && result.stocks && result.stocks.length > 0) {
           // 검색된 종목 업데이트
@@ -5161,8 +5311,8 @@ const AutoTrading = () => {
               try {
                 // 종목코드 검증: 6자리 숫자만 허용 (ELW, ETF 등 비표준 종목코드 제외)
                 const stockCode = String(stock.code).trim()
-                if (!/^\d{6}$/.test(stockCode)) {
-                  addLog(`[자동매수 건너뜀] ${stock.name} (${stockCode}): 지원하지 않는 종목코드 형식 (6자리 숫자만 지원)`, 'warning')
+                if (!isValidOrderCode(stockCode, market)) {
+                  addLog(`[자동매수 건너뜀] ${stock.name} (${stockCode}): 지원하지 않는 종목코드 형식`, 'warning')
                   console.log(`[자동매수] ${stock.name}: 종목코드 형식 오류로 건너뜀`)
                   continue
                 }
@@ -5193,7 +5343,10 @@ const AutoTrading = () => {
                     // 지정가: 매수호가 값 사용
                     // C# 코드: 호가비율 = 매수호가 / 100.0, 매수희망가 = 현재가 * (1.0 - 호가비율)
                     const 호가비율 = buyPriceSettings.매수호가 / 100.0
-                    orderPrice = Math.floor(buyPrice * (1.0 - 호가비율))
+                    // 미국주식은 소수점 2자리 가격을 쓰므로 원화처럼 버림하지 않는다
+                    orderPrice = market === 'US'
+                      ? Math.floor(buyPrice * (1.0 - 호가비율) * 100) / 100
+                      : Math.floor(buyPrice * (1.0 - 호가비율))
                     
                     // 지정가가 현재가보다 높으면 체결이 어려우므로 시장가로 변경
                     if (orderPrice > buyPrice) {
@@ -5258,6 +5411,8 @@ const AutoTrading = () => {
                     order_option: orderOption,
                     accountNo,
                     accountProductCode,
+                    market,
+                    exchange: stock.exchange,
                   })
                   console.log(`[자동매수] ${stock.name}: 주문 전송 완료`, orderResult)
                   
@@ -5599,8 +5754,8 @@ const AutoTrading = () => {
 
             // 종목코드 검증: 6자리 숫자만 허용 (ELW, ETF 등 비표준 종목코드 제외)
             const stockCode = String(holding.code).trim()
-            if (!/^\d{6}$/.test(stockCode)) {
-              addLog(`[자동매도 건너뜀] ${holding.name} (${stockCode}): 지원하지 않는 종목코드 형식 (6자리 숫자만 지원)`, 'warning')
+            if (!isValidOrderCode(stockCode, market)) {
+              addLog(`[자동매도 건너뜀] ${holding.name} (${stockCode}): 지원하지 않는 종목코드 형식`, 'warning')
               continue
             }
 
@@ -5678,6 +5833,8 @@ const AutoTrading = () => {
               order_option: orderOption,
               accountNo,
               accountProductCode,
+              market,
+              exchange: holding.exchange,
             })
             
             // 주문 성공 시 마지막 주문 시간 업데이트 (API 요청 제한 방지)
@@ -6063,8 +6220,8 @@ const AutoTrading = () => {
         try {
           // 종목코드 검증: 6자리 숫자만 허용 (ELW, ETF 등 비표준 종목코드 제외)
           const stockCode = String(stock.code).trim()
-          if (!/^\d{6}$/.test(stockCode)) {
-            addLog(`[전량매도 건너뜀] ${stock.name} (${stockCode}): 지원하지 않는 종목코드 형식 (6자리 숫자만 지원)`, 'warning')
+          if (!isValidOrderCode(stockCode, market)) {
+            addLog(`[전량매도 건너뜀] ${stock.name} (${stockCode}): 지원하지 않는 종목코드 형식`, 'warning')
             continue
           }
           
@@ -6127,7 +6284,7 @@ const AutoTrading = () => {
           const sIsLoss = (stock.profitPercent ?? 0) < 0
           const sSellType = sIsLoss ? sLossType : sProfitType
           const sSellOffset = sIsLoss ? sLossOffset : 0
-          const { price: sSellPrice, order_option: sSellOption } = resolveSellOrderPrice(sLivePrice, sSellType, sSellOffset)
+          const { price: sSellPrice, order_option: sSellOption } = resolveSellOrderPrice(sLivePrice, sSellType, sSellOffset, market)
 
           const sellAllOrderResult = await kiwoomApi.placeOrder({
             code: stockCode,
@@ -6137,6 +6294,8 @@ const AutoTrading = () => {
             order_option: sSellOption,
             accountNo,
             accountProductCode,
+            market,
+            exchange: (stock as any).exchange,
           })
           
           // 주문 성공 시 마지막 주문 시간 업데이트 (API 요청 제한 방지)
@@ -6296,8 +6455,8 @@ const AutoTrading = () => {
     try {
       // 종목코드 검증: 6자리 숫자만 허용
       const validStockCode = String(stockCode).trim()
-      if (!/^\d{6}$/.test(validStockCode)) {
-        addLog(`[매도 건너뜀] ${stockName} (${validStockCode}): 지원하지 않는 종목코드 형식 (6자리 숫자만 지원)`, 'warning')
+      if (!isValidOrderCode(validStockCode, market)) {
+        addLog(`[매도 건너뜀] ${stockName} (${validStockCode}): 지원하지 않는 종목코드 형식`, 'warning')
         return
       }
 
@@ -6361,7 +6520,7 @@ const AutoTrading = () => {
       const isLoss = (stock.profitPercent ?? 0) < 0
       const sellType = isLoss ? lossSellType : profitSellType
       const sellOffset = isLoss ? lossOffset : 0
-      const { price: sellPrice, order_option: sellOrderOption } = resolveSellOrderPrice(livePrice, sellType, sellOffset)
+      const { price: sellPrice, order_option: sellOrderOption } = resolveSellOrderPrice(livePrice, sellType, sellOffset, market)
 
       const orderParams = {
         code: validStockCode,
@@ -6371,6 +6530,8 @@ const AutoTrading = () => {
         order_option: sellOrderOption,
         accountNo,
         accountProductCode,
+        market,
+        exchange: (stock as any).exchange,
       }
       
       console.log(`[매도 주문 전송] ${stockName} (${validStockCode}):`, {
@@ -6808,6 +6969,7 @@ const AutoTrading = () => {
   // 서버가 재시작되면 키움 세션이 사라진다. 브라우저는 연결됨으로 알고 있어
   // 시세가 조용히 멈추므로, 주기적으로 서버 상태를 확인해 자동으로 다시 연결한다.
   const reconnectingRef = useRef(false)
+  const displacedNotifiedRef = useRef(false)
   useEffect(() => {
     if (!connected) return
 
@@ -6816,6 +6978,27 @@ const AutoTrading = () => {
       if (stopped || reconnectingRef.current) return
       try {
         const status = await kiwoomApi.getStatus()
+
+        // WebSocket 생존 여부를 기록한다 (폴링 주기 조정용)
+        webSocketAliveRef.current = Boolean(status.webSocketConnected)
+
+        // 같은 앱키로 다른 곳에서 접속해 밀려난 경우(R10001).
+        // 키움은 계좌당 WebSocket 세션이 1개뿐이라 모바일·PC를 동시에 쓰면 한쪽이 끊긴다.
+        // 이때 자동 재연결하면 서로 끊는 무한 핑퐁이 되므로 안내만 하고 멈춘다.
+        // (REST 조회·주문은 계속 동작하므로 폴링으로 시세를 갱신한다)
+        if (status.webSocketDisplaced) {
+          if (!displacedNotifiedRef.current) {
+            displacedNotifiedRef.current = true
+            addLog(
+              '실시간 시세(WebSocket) 연결이 다른 기기와 겹쳐 끊겼습니다. ' +
+              'REST 시세로 계속 갱신하지만, 빠른 실시간이 필요하면 다른 기기(모바일·HTS)의 실시간을 끄세요.',
+              'warning'
+            )
+          }
+          return
+        }
+        displacedNotifiedRef.current = false
+
         if (status.connected) return
 
         // 서버 세션이 끊김 → 저장된 키로 재연결
@@ -6886,6 +7069,13 @@ const AutoTrading = () => {
       if (savedAppkey) setAppkey(savedAppkey)
       if (savedSecretkey) setSecretkey(savedSecretkey)
       if (savedApiMode) setApiMode(savedApiMode as 'real' | 'virtual')
+
+      // 저장된 시장(국내/미국) 복원 + 그 시장의 매매시간 프리셋 적용
+      const savedMarket = localStorage.getItem('kiwoom_market')
+      if (savedMarket === 'US' || savedMarket === 'KR') {
+        setMarket(savedMarket)
+        applyMarketTimePreset(savedMarket)
+      }
 
       // 라이선스 세션은 HttpOnly 쿠키로 복원한다 (키를 localStorage에 두지 않는다)
       fetch('/api/auth/session', { credentials: 'include' })
@@ -7335,6 +7525,12 @@ const AutoTrading = () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [])
+
+  // 표시 통화: 미국주식은 USD, 국내는 원
+  const fmtMoney = (value: number | undefined | null) =>
+    market === 'US'
+      ? `$${(Number(value) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+      : `${(Number(value) || 0).toLocaleString()}원`
 
   return (
     <>
@@ -8081,6 +8277,40 @@ const AutoTrading = () => {
                     />
                     <span style={{ fontSize: '11px', fontWeight: 600, color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>신용매수</span>
                   </label>
+
+                  <span style={{ width: 1, height: 12, backgroundColor: theme === 'dark' ? '#4b5563' : '#d1d5db', margin: '0 2px' }} />
+
+                  {/* 시장 선택: 국내 / 미국 */}
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: theme === 'dark' ? '#d1d5db' : '#111827' }}>시장</span>
+                  {(['KR', 'US'] as const).map((m) => (
+                    <label key={m} style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: isRunning ? 'not-allowed' : 'pointer', opacity: isRunning && market !== m ? 0.5 : 1 }}>
+                      <input
+                        type="radio"
+                        name="market"
+                        value={m}
+                        checked={market === m}
+                        disabled={isRunning}
+                        onChange={() => {
+                          setMarket(m)
+                          setDetectedStocks([])
+                          setWatchlistStocks([])
+                          setHoldingStocks([])
+                          // 매매 시간을 시장에 맞춰 자동 전환한다.
+                          // 미국 정규장은 한국시간 22:30~05:00이라 자정을 넘는다.
+                          applyMarketTimePreset(m)
+                          localStorage.setItem('kiwoom_market', m)
+                          addLog(
+                            m === 'US'
+                              ? '시장 변경: 미국주식 (NASDAQ/NYSE/AMEX) — 매매시간 22:30~05:00 자동 적용'
+                              : '시장 변경: 국내주식 (KRX) — 매매시간 09:00~15:19 자동 적용',
+                            'info'
+                          )
+                        }}
+                        style={{ width: '12px', height: '12px' }}
+                      />
+                      <span style={{ fontSize: '11px', fontWeight: 600, color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>{m === 'US' ? '미국' : '국내'}</span>
+                    </label>
+                  ))}
                 </div>
               </div>
 
@@ -8211,11 +8441,11 @@ const AutoTrading = () => {
               )}
                   <div className="at-account-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px 6px', fontSize: '10px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <label style={{ whiteSpace: 'nowrap', fontWeight: 500, color: theme === 'dark' ? '#d1d5db' : '#111827' }}>예수금:</label>
+                  <label style={{ whiteSpace: 'nowrap', fontWeight: 500, color: theme === 'dark' ? '#d1d5db' : '#111827' }}>예수금({market === 'US' ? 'USD' : '원'}):</label>
                   <input
                     type="text"
                     readOnly
-                    value={accountInfoData?.deposit ? Number(accountInfoData.deposit).toLocaleString() : '-'}
+                    value={accountInfoData?.deposit ? fmtMoney(Number(accountInfoData.deposit)) : '-'}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -8233,7 +8463,7 @@ const AutoTrading = () => {
                   <input
                     type="text"
                     readOnly
-                    value={accountTotals.totalPurchase.toLocaleString()}
+                    value={fmtMoney(accountTotals.totalPurchase)}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -8251,7 +8481,7 @@ const AutoTrading = () => {
                   <input
                     type="text"
                     readOnly
-                    value={accountTotals.totalStockValue.toLocaleString()}
+                    value={fmtMoney(accountTotals.totalStockValue)}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -8269,7 +8499,7 @@ const AutoTrading = () => {
                   <input
                     type="text"
                     readOnly
-                    value={accountTotals.totalProfit.toLocaleString()}
+                    value={fmtMoney(accountTotals.totalProfit)}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -8310,10 +8540,10 @@ const AutoTrading = () => {
                     type="text"
                     readOnly
                     value={todayTotalRealizedProfit > 0 
-                      ? `+${todayTotalRealizedProfit.toLocaleString()}원`
+                      ? `+${fmtMoney(todayTotalRealizedProfit)}`
                       : todayTotalRealizedProfit < 0
-                      ? `${todayTotalRealizedProfit.toLocaleString()}원`
-                      : '0원'}
+                      ? fmtMoney(todayTotalRealizedProfit)
+                      : fmtMoney(0)}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -8494,11 +8724,11 @@ const AutoTrading = () => {
                                 <span>
                                   <span style={{ fontSize: '10px', color: '#9ca3af' }}>시장가</span>
                                   {order.price > 0 && (
-                                    <span style={{ fontSize: '10px', color: '#9ca3af' }}> ({order.price.toLocaleString()})</span>
+                                    <span style={{ fontSize: '10px', color: '#9ca3af' }}> ({fmtMoney(order.price)})</span>
                                   )}
                                 </span>
                               ) : (
-                                order.price.toLocaleString()
+                                fmtMoney(order.price)
                               )}
                             </td>
                             <td style={{ border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', padding: '4px 8px', textAlign: 'center', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>{order.status}</td>
@@ -8510,7 +8740,7 @@ const AutoTrading = () => {
                               fontWeight: (order.currentPrice) ? 'bold' : 'normal'
                             }}>
                               {order.currentPrice 
-                                ? order.currentPrice.toLocaleString() 
+                                ? fmtMoney(order.currentPrice) 
                                 : '-'}
                             </td>
                             <td style={{ 
@@ -8766,7 +8996,7 @@ const AutoTrading = () => {
                             textAlign: 'right', 
                             whiteSpace: 'nowrap',
                             color: theme === 'dark' ? '#d1d5db' : '#374151'
-                          }}>{stock.price.toLocaleString()}</td>
+                          }}>{fmtMoney(stock.price)}</td>
                           <td style={{ 
                             border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
                             padding: '4px 8px', 
@@ -8890,23 +9120,35 @@ const AutoTrading = () => {
                     }}>
                       {liveStock.name} ({liveStock.code}) 차트
                     </h3>
-                    <span style={{ 
-                      fontSize: '11px', 
-                      fontWeight: 'bold',
-                      backgroundImage: liveStock.changePercent > 0 
-                        ? 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)'
-                        : liveStock.changePercent < 0 
-                        ? 'linear-gradient(135deg, #3b82f6 0%, #2563eb 100%)'
-                        : theme === 'dark'
-                        ? 'linear-gradient(135deg, #9ca3af 0%, #6b7280 100%)'
-                        : 'linear-gradient(135deg, #6b7280 0%, #4b5563 100%)',
-                      WebkitBackgroundClip: 'text',
-                      WebkitTextFillColor: 'transparent',
-                      backgroundClip: 'text'
-                    }}>
-                      {liveStock.price.toLocaleString()}원 
-                      ({liveStock.changePercent > 0 ? '+' : ''}{liveStock.changePercent.toFixed(2)}%)
-                    </span>
+                    {/* 현재가 + 실시간 등락률 배지 (가독성을 위해 배경색 사용) */}
+                    {(() => {
+                      const rate = liveStock.changePercent || 0
+                      const isUp = rate > 0
+                      const isDown = rate < 0
+                      const fg = isUp ? '#dc2626' : isDown ? '#2563eb' : (theme === 'dark' ? '#d1d5db' : '#4b5563')
+                      const bg = isUp ? 'rgba(220,38,38,0.12)' : isDown ? 'rgba(37,99,235,0.12)' : 'rgba(107,114,128,0.12)'
+                      return (
+                        <span style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          padding: '1px 6px',
+                          borderRadius: '4px',
+                          backgroundColor: bg,
+                          border: `1px solid ${fg}`,
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          color: fg,
+                          whiteSpace: 'nowrap',
+                        }}>
+                          {fmtMoney(liveStock.price)}
+                          <span>
+                            {isUp ? '▲' : isDown ? '▼' : '–'}
+                            {Math.abs(rate).toFixed(2)}%
+                          </span>
+                        </span>
+                      )
+                    })()}
                   </div>
                   <div style={{ display: 'flex', gap: '4px' }}>
                     {(['min', '5', '15', '30', '60', 'day'] as const).map((period) => (
@@ -8955,6 +9197,7 @@ const AutoTrading = () => {
                   isConnected={connected}
                   stockInfo={liveStock}
                   isSelected={true} // 선택된 종목이므로 true
+                  market={market}
                 />
               </div>
               )
@@ -9588,7 +9831,7 @@ const AutoTrading = () => {
                             fontSize: '13px',
                             lineHeight: '1.2',
                             width: `${columnWidths.price}px`
-                          }}>{stock.price.toLocaleString()}</td>
+                          }}>{fmtMoney(stock.price)}</td>
                           <td style={{ 
                             border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', 
                             padding: '2px 6px', 
@@ -9950,7 +10193,7 @@ const AutoTrading = () => {
                       
                       try {
                         addLog('조건식 검색 시작...', 'info')
-                        const result = await kiwoomApi.searchCondition(conditions)
+                        const result = await kiwoomApi.searchCondition(conditions, market)
                         
                         if (result.success && result.stocks && result.stocks.length > 0) {
                           const newStocks: DetectedStock[] = result.stocks.map((stock: any) => ({
@@ -9964,6 +10207,9 @@ const AutoTrading = () => {
                             highPrice: stock.highPrice,
                             detectedCondition: result.appliedConditions.join(', '),
                             detectedTime: new Date().toLocaleTimeString(),
+                            exchange: stock.exchange,
+                            market,
+                            currency: market === 'US' ? 'USD' : 'KRW',
                           }))
                           
                           applyConditionResults(newStocks)
@@ -10900,6 +11146,29 @@ const AutoTrading = () => {
                   WebkitTextFillColor: 'transparent',
                   backgroundClip: 'text'
                 }}>매매시간 설정</h4>
+                {/* 시장별 프리셋 안내 + 되돌리기 */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10px', marginBottom: '4px', color: theme === 'dark' ? '#9ca3af' : '#6b7280' }}>
+                  <span>
+                    {market === 'US'
+                      ? '미국 정규장 (한국시간 22:30~05:00)'
+                      : '국내 정규장 (09:00~15:19)'}
+                  </span>
+                  <button
+                    onClick={() => applyMarketTimePreset(market)}
+                    disabled={isRunning}
+                    style={{
+                      padding: '1px 6px',
+                      fontSize: '10px',
+                      borderRadius: '4px',
+                      border: 'none',
+                      cursor: isRunning ? 'not-allowed' : 'pointer',
+                      backgroundColor: isRunning ? '#9ca3af' : '#2563eb',
+                      color: 'white',
+                    }}
+                  >
+                    기본값으로
+                  </button>
+                </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px', fontSize: '11px', marginBottom: '6px', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
                   <span>시작:</span>
                   <Hms h={startHour} m={startMinute} onH={setStartHour} onM={setStartMinute} theme={theme} />
