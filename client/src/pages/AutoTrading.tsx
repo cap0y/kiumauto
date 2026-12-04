@@ -4,7 +4,7 @@ import { kiwoomApi } from '../api/kiwoom'
 import apiClient, { authHeaders } from '../api/client'
 import { useKiwoomStore } from '../store/useKiwoomStore'
 import { useThemeStore } from '../store/useThemeStore'
-import { hmsToSec, secInRange, pad2, stepSellTier, MARKET_TIME_PRESETS } from '../utils/tradingTime'
+import { hmsToSec, secInRange, pad2, stepSellTier, MARKET_TIME_PRESETS, isNearSessionEnd } from '../utils/tradingTime'
 import toast from 'react-hot-toast'
 import {
   LineChart,
@@ -36,14 +36,47 @@ const AMOUNT_BY_MARKET = {
     unit: '원',
   },
   US: {
-    default: 100,
+    default: 5,
     min: 1,
     max: 100_000,
     step: 1,
-    presets: [50, 100, 500, 1000, 5000] as number[],
+    presets: [5, 50, 100, 500, 1000, 5000] as number[],
     unit: 'USD',
   },
 } as const
+
+/** 미국주식 전용 투자조건 (KIS 세팅 화면 대응) */
+const US_TRADING_DEFAULTS = {
+  marketCloseClear: true,
+  stopLossLimit: 3,
+  minStockPrice: 0.5,
+  maxStockPrice: 0,
+  oneTradePerSymbol: false,
+  highestPriceAutoSell: true,
+  highestPriceDropPct: 3.0,
+  useOnlyWatchlist: false,
+  watchSymbols: [] as string[],
+}
+
+/** 시장별 주문 설정 기본값 (미국=KIS 세팅 화면) */
+const ORDER_DEFAULTS_BY_MARKET = {
+  KR: {
+    buyOption: '지정가' as '시장가' | '지정가',
+    profitTarget: 10,
+    profitType: 'market' as 'market' | 'limit',
+    lossLimit: -3,
+    lossType: 'market' as 'market' | 'limit',
+    maxSimultaneousBuy: 10,
+  },
+  US: {
+    buyOption: '지정가' as '시장가' | '지정가',
+    profitTarget: 800,
+    profitType: 'market' as 'market' | 'limit', // 매도가격: 시장가
+    lossLimit: -3,
+    lossType: 'market' as 'market' | 'limit',
+    maxSimultaneousBuy: 5,
+  },
+}
 
 const clampAmount = (value: number, m: 'KR' | 'US') => {
   const cfg = AMOUNT_BY_MARKET[m]
@@ -1095,6 +1128,43 @@ const AutoTrading = () => {
   const [trailingStop, setTrailingStop] = useState<boolean>(true)
   const [trailingProfitThreshold, setTrailingProfitThreshold] = useState<number>(5)
   const [trailingDropThreshold, setTrailingDropThreshold] = useState<number>(-3.0)
+
+  // 미국주식 전용 투자조건 (KIS 세팅 대응)
+  const [usMarketCloseClear, setUsMarketCloseClear] = useState(US_TRADING_DEFAULTS.marketCloseClear)
+  const [usStopLossLimit, setUsStopLossLimit] = useState(US_TRADING_DEFAULTS.stopLossLimit)
+  const [usMinStockPrice, setUsMinStockPrice] = useState(US_TRADING_DEFAULTS.minStockPrice)
+  const [usMaxStockPrice, setUsMaxStockPrice] = useState(US_TRADING_DEFAULTS.maxStockPrice)
+  const [usOneTradePerSymbol, setUsOneTradePerSymbol] = useState(US_TRADING_DEFAULTS.oneTradePerSymbol)
+  const [usHighestPriceAutoSell, setUsHighestPriceAutoSell] = useState(US_TRADING_DEFAULTS.highestPriceAutoSell)
+  const [usHighestPriceDropPct, setUsHighestPriceDropPct] = useState(US_TRADING_DEFAULTS.highestPriceDropPct)
+  const [usUseOnlyWatchlist, setUsUseOnlyWatchlist] = useState(US_TRADING_DEFAULTS.useOnlyWatchlist)
+  const [usWatchSymbols, setUsWatchSymbols] = useState<string[]>(US_TRADING_DEFAULTS.watchSymbols)
+  const [usWatchInput, setUsWatchInput] = useState('')
+  const usTradedSymbolsRef = useRef<Set<string>>(new Set())
+  const usStopLossCountsRef = useRef<Map<string, number>>(new Map())
+  const usHighestPricesRef = useRef<Map<string, number>>(new Map())
+  const usSettingsRef = useRef({
+    marketCloseClear: US_TRADING_DEFAULTS.marketCloseClear,
+    stopLossLimit: US_TRADING_DEFAULTS.stopLossLimit,
+    minStockPrice: US_TRADING_DEFAULTS.minStockPrice,
+    maxStockPrice: US_TRADING_DEFAULTS.maxStockPrice,
+    oneTradePerSymbol: US_TRADING_DEFAULTS.oneTradePerSymbol,
+    highestPriceAutoSell: US_TRADING_DEFAULTS.highestPriceAutoSell,
+    highestPriceDropPct: US_TRADING_DEFAULTS.highestPriceDropPct,
+    useOnlyWatchlist: US_TRADING_DEFAULTS.useOnlyWatchlist,
+    watchSymbols: US_TRADING_DEFAULTS.watchSymbols as string[],
+  })
+  usSettingsRef.current = {
+    marketCloseClear: usMarketCloseClear,
+    stopLossLimit: usStopLossLimit,
+    minStockPrice: usMinStockPrice,
+    maxStockPrice: usMaxStockPrice,
+    oneTradePerSymbol: usOneTradePerSymbol,
+    highestPriceAutoSell: usHighestPriceAutoSell,
+    highestPriceDropPct: usHighestPriceDropPct,
+    useOnlyWatchlist: usUseOnlyWatchlist,
+    watchSymbols: usWatchSymbols,
+  }
 
   // 매매시간 상태 계산 (1초 갱신)
   useEffect(() => {
@@ -3595,6 +3665,10 @@ const AutoTrading = () => {
 
           if (sellResult && (sellResult.success || sellResult.orderNumber)) {
             addLog(`[손절 완료] ${stock.name} ${sellQty}주 시장가 매도 주문 완료`, 'success')
+            if (marketRef.current === 'US') {
+              const key = stockCode.toUpperCase()
+              usStopLossCountsRef.current.set(key, (usStopLossCountsRef.current.get(key) || 0) + 1)
+            }
             setOrderLogs(prev => [{
               id: Date.now(),
               date: new Date().toLocaleDateString('ko-KR'),
@@ -3982,6 +4056,58 @@ const AutoTrading = () => {
     }
   }
 
+  /** 시장별 주문설정(매수/매도/익절/손절) 적용 */
+  const applyMarketOrderDefaults = (m: 'KR' | 'US', opts?: { force?: boolean }) => {
+    const key = `orderSettings_${m}`
+    if (!opts?.force) {
+      const saved = localStorage.getItem(key)
+      if (saved) {
+        try {
+          const parsed = JSON.parse(saved)
+          if (parsed.buyOption === '시장가' || parsed.buyOption === '지정가') {
+            setBuyPriceSettings(prev => ({
+              ...prev,
+              종목별매수가격설정실행: true,
+              매수가격옵션: parsed.buyOption,
+              매수호가: Number(parsed.buyOffset) || 0,
+            }))
+          }
+          if (parsed.profitTarget !== undefined) setProfitTarget(Number(parsed.profitTarget))
+          if (parsed.profitType === 'market' || parsed.profitType === 'limit') setProfitType(parsed.profitType)
+          if (parsed.lossLimit !== undefined) setLossLimit(Number(parsed.lossLimit))
+          if (parsed.lossType === 'market' || parsed.lossType === 'limit') setLossType(parsed.lossType)
+          if (parsed.maxSimultaneousBuy !== undefined) setMaxSimultaneousBuy(Number(parsed.maxSimultaneousBuy) || ORDER_DEFAULTS_BY_MARKET[m].maxSimultaneousBuy)
+          return
+        } catch {
+          // fall through to defaults
+        }
+      }
+    }
+    const d = ORDER_DEFAULTS_BY_MARKET[m]
+    setBuyPriceSettings({
+      종목별매수가격설정실행: true,
+      매수가격옵션: d.buyOption,
+      매수호가: 0,
+    })
+    setProfitTarget(d.profitTarget)
+    setProfitType(d.profitType)
+    setLossLimit(d.lossLimit)
+    setLossType(d.lossType)
+    setMaxSimultaneousBuy(d.maxSimultaneousBuy)
+  }
+
+  const saveMarketOrderSettings = (m: 'KR' | 'US') => {
+    localStorage.setItem(`orderSettings_${m}`, JSON.stringify({
+      buyOption: buyPriceSettings.매수가격옵션,
+      buyOffset: buyPriceSettings.매수호가,
+      profitTarget,
+      profitType,
+      lossLimit,
+      lossType,
+      maxSimultaneousBuy,
+    }))
+  }
+
   /** 시장 선택 시 매매시간을 그 시장의 정규장 시간으로 맞춘다. */
   const applyMarketTimePreset = (m: 'KR' | 'US') => {
     const preset = MARKET_TIME_PRESETS[m]
@@ -3996,6 +4122,11 @@ const AutoTrading = () => {
     setDropSellStartHour(preset.dropSellHour)
     setDropSellStartMinute(preset.dropSellMinute)
     setDropSellEndSecond(0)
+    // 미국: 종료 5분전 청산 기본 ON (KIS와 동일)
+    if (m === 'US') {
+      setDropSellTime(true)
+      setUsMarketCloseClear(true)
+    }
 
     if (preset.pause) {
       setPauseBuyEnabled(true)
@@ -4015,6 +4146,20 @@ const AutoTrading = () => {
       endHour: preset.openBuy.endHour,
       endMinute: preset.openBuy.endMinute,
     }))
+  }
+
+  /** 미국 지정종목 추가 (쉼표/공백 구분) */
+  const addUsWatchSymbols = (raw: string) => {
+    const parts = raw.toUpperCase().replace(/\s+/g, ',').split(',').map(s => s.trim()).filter(Boolean)
+    if (parts.length === 0) return
+    setUsWatchSymbols(prev => {
+      const set = new Set(prev)
+      for (const p of parts) {
+        if (/^[A-Z][A-Z0-9.\-]{0,11}$/.test(p)) set.add(p)
+      }
+      return Array.from(set)
+    })
+    setUsWatchInput('')
   }
 
   // 조건식 선택/해제
@@ -4195,7 +4340,7 @@ const AutoTrading = () => {
       if (result.success && result.stocks && result.stocks.length > 0) {
         // 검색된 종목 추가
         // 자동매매 시작 시점의 가격과 등락률을 저장
-        const newStocks: DetectedStock[] = result.stocks.map((stock: any) => ({
+        let mapped: DetectedStock[] = result.stocks.map((stock: any) => ({
           code: stock.code,
           name: stock.name,
           price: stock.price,
@@ -4212,6 +4357,35 @@ const AutoTrading = () => {
           exchange: stock.exchange,
           currency: market === 'US' ? 'USD' : 'KRW',
         }))
+
+        // 미국: 지정한 종목만 매매
+        if (market === 'US' && usUseOnlyWatchlist && usWatchSymbols.length > 0) {
+          const allow = new Set(usWatchSymbols.map(s => s.toUpperCase()))
+          const before = mapped.length
+          mapped = mapped.filter(s => allow.has(String(s.code).toUpperCase()))
+          addLog(`[지정종목] 검색 ${before}개 → 지정종목 ${mapped.length}개`, 'info')
+        }
+
+        // 지정종목만 매매인데 검색에 없으면, 지정 목록을 감시 대상으로 직접 넣는다
+        if (market === 'US' && usUseOnlyWatchlist && mapped.length === 0 && usWatchSymbols.length > 0) {
+          mapped = usWatchSymbols.map(code => ({
+            code,
+            name: code,
+            price: 0,
+            change: 0,
+            changePercent: 0,
+            volume: 0,
+            detectedCondition: '지정종목',
+            detectedTime: new Date().toLocaleTimeString(),
+            startPrice: 0,
+            detectedChangePercent: 0,
+            market: 'US' as const,
+            currency: 'USD',
+          }))
+          addLog(`[지정종목] 검색 결과 없음 → 지정 ${mapped.length}종목을 감시 대상으로 등록`, 'info')
+        }
+
+        const newStocks = mapped
         
         applyConditionResults(newStocks)
         
@@ -4905,6 +5079,23 @@ const AutoTrading = () => {
       return false
     }
 
+    // 미국주식 전용 매수 한도 (KIS check_buy_limits)
+    if (marketRef.current === 'US') {
+      const us = usSettingsRef.current
+      const code = String(stock.code).trim().toUpperCase()
+      if (us.useOnlyWatchlist) {
+        const allow = new Set(us.watchSymbols.map(s => s.toUpperCase()))
+        if (!allow.has(code)) return false
+      }
+      if (us.oneTradePerSymbol && usTradedSymbolsRef.current.has(code)) return false
+      if (us.stopLossLimit > 0 && (usStopLossCountsRef.current.get(code) || 0) >= us.stopLossLimit) {
+        return false
+      }
+      const px = stock.price || 0
+      if (us.minStockPrice > 0 && px > 0 && px < us.minStockPrice) return false
+      if (us.maxStockPrice > 0 && px > us.maxStockPrice) return false
+    }
+
     // 전략별 시간 구간 비교용 (분 단위)
     const nowForStrategy = new Date()
     const currentTime = nowForStrategy.getHours() * 60 + nowForStrategy.getMinutes()
@@ -5250,6 +5441,22 @@ const AutoTrading = () => {
       if (!codes.has(code)) stepSoldRef.current.delete(code)
     }
   }, [holdingStocks])
+
+  /** 미국: 최고가 대비 하락 매도 (KIS highest_price_auto_sell) */
+  const checkUsHighestPriceDrop = (holding: HoldingStock): boolean => {
+    if (marketRef.current !== 'US' || !usSettingsRef.current.highestPriceAutoSell) return false
+    const code = String(holding.code).trim().toUpperCase()
+    const px = holding.currentPrice || 0
+    if (px <= 0) return false
+    const high = Math.max(usHighestPricesRef.current.get(code) || 0, px)
+    usHighestPricesRef.current.set(code, high)
+    const dropPct = (1 - px / high) * 100
+    if (dropPct >= usSettingsRef.current.highestPriceDropPct) {
+      addLog(`[미국매도] ${holding.name}: 최고가 대비 ${dropPct.toFixed(2)}% 하락 (기준 ${usSettingsRef.current.highestPriceDropPct}%)`, 'warning')
+      return true
+    }
+    return false
+  }
 
   // 매도 조건 확인 함수 (My_매도신호_1 로직 적용)
   const checkSellConditions = (holding: HoldingStock): boolean => {
@@ -5802,9 +6009,13 @@ const AutoTrading = () => {
                   setDailyTradeCount(prev => prev + 1)
                 }
 
+                if (marketRef.current === 'US' && usSettingsRef.current.oneTradePerSymbol) {
+                  usTradedSymbolsRef.current.add(String(stock.code).trim().toUpperCase())
+                }
+
                 const priceTypeText = buyPriceSettings.종목별매수가격설정실행 
-                  ? (buyPriceSettings.매수가격옵션 === '시장가' ? '시장가' : `지정가(${orderPrice.toLocaleString()}원)`)
-                  : `지정가(${orderPrice.toLocaleString()}원)`
+                  ? (buyPriceSettings.매수가격옵션 === '시장가' ? '시장가' : `지정가(${fmtMoneyByMarket(orderPrice, market)})`)
+                  : `지정가(${fmtMoneyByMarket(orderPrice, market)})`
                 addLog(`[자동매수] ${stock.name} ${quantity}주 매수 주문 (${priceTypeText}, 주문번호: ${orderResult?.orderNumber || 'N/A'}, 매매횟수: ${tradeCount + 1}/${tradeLimitPerStock})`, 'success')
                 
                 // API 호출 제한을 위한 딜레이
@@ -5830,8 +6041,12 @@ const AutoTrading = () => {
       const nowDate = new Date()
       const nowSecValue = hmsToSec(nowDate.getHours(), nowDate.getMinutes(), nowDate.getSeconds())
       const gate = timeGateRef.current
-      // 목표시간 도달 → 전량매도 (단계별 익절 사용 중에도 우선)
-      const dropSellNow = gate.dropSellTime && nowSecValue >= hmsToSec(gate.dropSellStartHour, gate.dropSellStartMinute, gate.dropSellEndSecond)
+      // 목표시간/장마감 청산 → 전량매도
+      // 미국: 종료 N분 전~유예 (자정 넘김 안전). 국내: 목표시각 이후.
+      const dropSellNow = marketRef.current === 'US'
+        ? (usSettingsRef.current.marketCloseClear || gate.dropSellTime) &&
+          isNearSessionEnd(nowSecValue, gate.endHour, gate.endMinute, gate.endSecond, 5, 30)
+        : gate.dropSellTime && nowSecValue >= hmsToSec(gate.dropSellStartHour, gate.dropSellStartMinute, gate.dropSellEndSecond)
       const stepEnabled = stepProfitRef.current.사용
       // 손절은 단계별 익절 사용 여부와 무관하게 항상 적용한다.
       // (단계별 손절이 -10%여도 기타 매도 -3%가 더 타이트하면 그쪽을 따른다)
@@ -5846,9 +6061,11 @@ const AutoTrading = () => {
 
         // 손절 기준 도달 → 전량 매도
         const stopLossHit = hardStop < 0 && holding.profitPercent <= hardStop
-        const forceFullSell = dropSellNow || stopLossHit
-        // 단계별 익절이 켜져 있으면 단계 로직만 사용 (C#과 동일: else-if 구조)
-        const stepPlan = !forceFullSell && stepEnabled ? getStepSellPlan(holding) : null
+        const usHighDropHit = !stopLossHit && !dropSellNow && checkUsHighestPriceDrop(holding)
+        const forceFullSell = dropSellNow || stopLossHit || usHighDropHit
+        // 국내: 단계별 익절 우선. 미국: KIS처럼 익절/손절/최고가하락 단순 매도.
+        const useStepSell = stepEnabled && marketRef.current !== 'US'
+        const stepPlan = !forceFullSell && useStepSell ? getStepSellPlan(holding) : null
         const sellQuantity = forceFullSell
           ? holding.quantity
           : stepPlan
@@ -5857,9 +6074,13 @@ const AutoTrading = () => {
 
         if (stopLossHit) {
           addLog(`[손절] ${holding.name}: 현재 수익률 ${holding.profitPercent.toFixed(2)}% ≤ 기준 ${hardStop}% → 전량 매도`, 'warning')
+          if (marketRef.current === 'US') {
+            const code = String(holding.code).trim().toUpperCase()
+            usStopLossCountsRef.current.set(code, (usStopLossCountsRef.current.get(code) || 0) + 1)
+          }
         }
         
-        if (forceFullSell || stepPlan || (!stepEnabled && checkSellConditions(holding))) {
+        if (forceFullSell || stepPlan || (!useStepSell && checkSellConditions(holding))) {
           try {
             // 매도 가격 결정
             let sellPrice = 0 // 시장가
@@ -7425,6 +7646,27 @@ const AutoTrading = () => {
           console.error('기타조건 설정 파싱 오류:', e)
         }
       }
+
+      // 미국주식 투자조건 로드
+      const savedUsTrading = localStorage.getItem('usTradingSettings')
+      if (savedUsTrading) {
+        try {
+          const parsed = JSON.parse(savedUsTrading)
+          if (parsed.marketCloseClear !== undefined) setUsMarketCloseClear(!!parsed.marketCloseClear)
+          if (parsed.stopLossLimit !== undefined) setUsStopLossLimit(Number(parsed.stopLossLimit) || 0)
+          if (parsed.minStockPrice !== undefined) setUsMinStockPrice(Number(parsed.minStockPrice) || 0)
+          if (parsed.maxStockPrice !== undefined) setUsMaxStockPrice(Number(parsed.maxStockPrice) || 0)
+          if (parsed.oneTradePerSymbol !== undefined) setUsOneTradePerSymbol(!!parsed.oneTradePerSymbol)
+          if (parsed.highestPriceAutoSell !== undefined) setUsHighestPriceAutoSell(!!parsed.highestPriceAutoSell)
+          if (parsed.highestPriceDropPct !== undefined) setUsHighestPriceDropPct(Number(parsed.highestPriceDropPct) || 3)
+          if (parsed.useOnlyWatchlist !== undefined) setUsUseOnlyWatchlist(!!parsed.useOnlyWatchlist)
+          if (Array.isArray(parsed.watchSymbols)) {
+            setUsWatchSymbols(parsed.watchSymbols.map((s: any) => String(s).toUpperCase()).filter(Boolean))
+          }
+        } catch (e) {
+          console.error('미국주식 투자조건 파싱 오류:', e)
+        }
+      }
       
       // 단계별 익절 설정 로드
       const savedStepProfit = localStorage.getItem('stepProfitSettings')
@@ -7453,6 +7695,38 @@ const AutoTrading = () => {
         setTrailingProfitThreshold(5)
         setTrailingDropThreshold(-3.0)
         localStorage.setItem('tradingDefaultsVersion', '4')
+      }
+
+      // 시장별 주문설정이 있으면 공통 sellPriceSettings보다 우선 적용
+      const bootMarket = localStorage.getItem('kiwoom_market') === 'US' ? 'US' : 'KR'
+      const savedOrder = localStorage.getItem(`orderSettings_${bootMarket}`)
+      if (savedOrder) {
+        try {
+          const parsed = JSON.parse(savedOrder)
+          if (parsed.buyOption === '시장가' || parsed.buyOption === '지정가') {
+            setBuyPriceSettings(prev => ({
+              ...prev,
+              종목별매수가격설정실행: true,
+              매수가격옵션: parsed.buyOption,
+              매수호가: Number(parsed.buyOffset) || 0,
+            }))
+          }
+          if (parsed.profitTarget !== undefined) setProfitTarget(Number(parsed.profitTarget))
+          if (parsed.profitType === 'market' || parsed.profitType === 'limit') setProfitType(parsed.profitType)
+          if (parsed.lossLimit !== undefined) setLossLimit(Number(parsed.lossLimit))
+          if (parsed.lossType === 'market' || parsed.lossType === 'limit') setLossType(parsed.lossType)
+          if (parsed.maxSimultaneousBuy !== undefined) setMaxSimultaneousBuy(Number(parsed.maxSimultaneousBuy) || ORDER_DEFAULTS_BY_MARKET[bootMarket].maxSimultaneousBuy)
+        } catch {
+          // ignore
+        }
+      } else if (bootMarket === 'US') {
+        const d = ORDER_DEFAULTS_BY_MARKET.US
+        setBuyPriceSettings({ 종목별매수가격설정실행: true, 매수가격옵션: d.buyOption, 매수호가: 0 })
+        setProfitTarget(d.profitTarget)
+        setProfitType(d.profitType)
+        setLossLimit(d.lossLimit)
+        setLossType(d.lossType)
+        setMaxSimultaneousBuy(d.maxSimultaneousBuy)
       }
     } catch (error) {
       console.error('매매설정 로드 오류:', error)
@@ -7536,6 +7810,26 @@ const AutoTrading = () => {
       localStorage.setItem('amountPerStock', amountPerStock.toString())
       localStorage.setItem(`amountPerStock_${market}`, amountPerStock.toString())
       localStorage.setItem('maxSimultaneousBuy', maxSimultaneousBuy.toString())
+      localStorage.setItem('usTradingSettings', JSON.stringify({
+        marketCloseClear: usMarketCloseClear,
+        stopLossLimit: usStopLossLimit,
+        minStockPrice: usMinStockPrice,
+        maxStockPrice: usMaxStockPrice,
+        oneTradePerSymbol: usOneTradePerSymbol,
+        highestPriceAutoSell: usHighestPriceAutoSell,
+        highestPriceDropPct: usHighestPriceDropPct,
+        useOnlyWatchlist: usUseOnlyWatchlist,
+        watchSymbols: usWatchSymbols,
+      }))
+      localStorage.setItem(`orderSettings_${market}`, JSON.stringify({
+        buyOption: buyPriceSettings.매수가격옵션,
+        buyOffset: buyPriceSettings.매수호가,
+        profitTarget,
+        profitType,
+        lossLimit,
+        lossType,
+        maxSimultaneousBuy,
+      }))
       localStorage.setItem('tradeLimitPerStock', tradeLimitPerStock.toString())
       localStorage.setItem('maxDailyStocks', maxDailyStocks.toString())
       localStorage.setItem('feePercent', feePercent.toString())
@@ -7596,7 +7890,9 @@ const AutoTrading = () => {
     startHour, startMinute, endHour, endMinute, endSecond, dropSellTime, dropSellStartHour, dropSellStartMinute, dropSellEndSecond,
     pauseBuyEnabled, pauseStartHour, pauseStartMinute, pauseEndHour, pauseEndMinute, stepProfit,
     profitTarget, profitType, lossLimit, lossType, lossPriceOffset,
-    autoStart, trailingStop, trailingProfitThreshold, trailingDropThreshold
+    autoStart, trailingStop, trailingProfitThreshold, trailingDropThreshold,
+    usMarketCloseClear, usStopLossLimit, usMinStockPrice, usMaxStockPrice, usOneTradePerSymbol,
+    usHighestPriceAutoSell, usHighestPriceDropPct, usUseOnlyWatchlist, usWatchSymbols,
   ])
 
   // 알고리즘 설정값 localStorage에서 로드
@@ -8469,26 +8765,28 @@ const AutoTrading = () => {
                         checked={market === m}
                         disabled={isRunning}
                         onChange={() => {
-                          // 현재 시장 금액을 따로 보관해 두고, 전환 시장 금액으로 교체
+                          // 현재 시장 금액·주문설정을 보관 후, 전환 시장 값으로 교체
                           localStorage.setItem(`amountPerStock_${market}`, String(amountPerStock))
+                          saveMarketOrderSettings(market)
                           const savedNext = localStorage.getItem(`amountPerStock_${m}`)
                           const nextAmount = savedNext
                             ? clampAmount(Number(savedNext), m)
                             : AMOUNT_BY_MARKET[m].default
                           setAmountPerStock(nextAmount)
+                          applyMarketOrderDefaults(m)
 
                           setMarket(m)
                           setDetectedStocks([])
                           setWatchlistStocks([])
                           setHoldingStocks([])
                           // 매매 시간을 시장에 맞춰 자동 전환한다.
-                          // 미국 정규장은 한국시간 22:30~05:00이라 자정을 넘는다.
                           applyMarketTimePreset(m)
                           localStorage.setItem('kiwoom_market', m)
+                          const od = ORDER_DEFAULTS_BY_MARKET[m]
                           addLog(
                             m === 'US'
-                              ? `시장 변경: 미국주식 — 매매시간 22:30~05:00, 종목당 매수금액 ${fmtMoneyByMarket(nextAmount, 'US')}`
-                              : `시장 변경: 국내주식 — 매매시간 09:00~15:19, 종목당 매수금액 ${fmtMoneyByMarket(nextAmount, 'KR')}`,
+                              ? `시장 변경: 미국 — 매수${od.buyOption}/매도시장가, 익절 ${od.profitTarget}%, 손절 ${od.lossLimit}%`
+                              : `시장 변경: 국내 — 매매시간 09:00~15:19, 익절 ${od.profitTarget}%, 손절 ${od.lossLimit}%`,
                             'info'
                           )
                         }}
@@ -11334,7 +11632,7 @@ const AutoTrading = () => {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10px', marginBottom: '4px', color: theme === 'dark' ? '#9ca3af' : '#6b7280' }}>
                   <span>
                     {market === 'US'
-                      ? '미국 정규장 (한국시간 22:30~05:00)'
+                      ? '미국장 (한국시간 18:00~06:45, 프리마켓 포함)'
                       : '국내 정규장 (09:00~15:19)'}
                   </span>
                   <button
@@ -11359,18 +11657,44 @@ const AutoTrading = () => {
                   <span style={{ marginLeft: '4px' }}>~ 종료:</span>
                   <Hms h={endHour} m={endMinute} s={endSecond} onH={setEndHour} onM={setEndMinute} onS={setEndSecond} theme={theme} />
                 </div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', marginBottom: '4px', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
-                  <input
-                    type="checkbox"
-                    checked={dropSellTime}
-                    onChange={(e) => setDropSellTime(e.target.checked)}
-                    style={{ width: '16px', height: '16px', borderRadius: '3px' }}
-                  />
-                  목표시간 도달시 보유종목 전량매도
-                </label>
-                <div style={{ marginLeft: '22px', marginBottom: '6px' }}>
-                  <Hms h={dropSellStartHour} m={dropSellStartMinute} s={dropSellEndSecond} onH={setDropSellStartHour} onM={setDropSellStartMinute} onS={setDropSellEndSecond} theme={theme} disabled={!dropSellTime} />
-                </div>
+                {market === 'US' ? (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', marginBottom: '6px', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
+                    <input
+                      type="checkbox"
+                      checked={usMarketCloseClear}
+                      onChange={(e) => {
+                        const on = e.target.checked
+                        setUsMarketCloseClear(on)
+                        setDropSellTime(on)
+                        if (on) {
+                          // 종료 5분 전으로 청산 시각 맞춤
+                          const endTotal = endHour * 60 + endMinute - 5
+                          const adj = ((endTotal % (24 * 60)) + 24 * 60) % (24 * 60)
+                          setDropSellStartHour(Math.floor(adj / 60))
+                          setDropSellStartMinute(adj % 60)
+                          setDropSellEndSecond(0)
+                        }
+                      }}
+                      style={{ width: '16px', height: '16px', borderRadius: '3px' }}
+                    />
+                    종료시 5분전에 보유종목 청산
+                  </label>
+                ) : (
+                  <>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', marginBottom: '4px', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
+                      <input
+                        type="checkbox"
+                        checked={dropSellTime}
+                        onChange={(e) => setDropSellTime(e.target.checked)}
+                        style={{ width: '16px', height: '16px', borderRadius: '3px' }}
+                      />
+                      목표시간 도달시 보유종목 전량매도
+                    </label>
+                    <div style={{ marginLeft: '22px', marginBottom: '6px' }}>
+                      <Hms h={dropSellStartHour} m={dropSellStartMinute} s={dropSellEndSecond} onH={setDropSellStartHour} onM={setDropSellStartMinute} onS={setDropSellEndSecond} theme={theme} disabled={!dropSellTime} />
+                    </div>
+                  </>
+                )}
                 <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', marginBottom: '4px', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
                   <input
                     type="checkbox"
@@ -11415,9 +11739,157 @@ const AutoTrading = () => {
                 <div style={{ fontSize: '11px', color: canBuy ? '#22c55e' : (theme === 'dark' ? '#fbbf24' : '#b45309') }}>
                   매수상태: {canBuy ? '진행중' : `중단 (${buyBlockReason})`}
                   {pauseBuyEnabled ? ` · 시간대정지 ${pad2(pauseStartHour)}:${pad2(pauseStartMinute)}~${pad2(pauseEndHour)}:${pad2(pauseEndMinute)}` : ''}
-                  {dropSellTime ? ` · 전량매도 ${pad2(dropSellStartHour)}:${pad2(dropSellStartMinute)}:${pad2(dropSellEndSecond)}` : ''}
+                  {market === 'US'
+                    ? (usMarketCloseClear ? ' · 종료 5분전 청산' : '')
+                    : (dropSellTime ? ` · 전량매도 ${pad2(dropSellStartHour)}:${pad2(dropSellStartMinute)}:${pad2(dropSellEndSecond)}` : '')}
                 </div>
               </div>
+
+              {/* 미국주식 투자조건 (KIS 세팅 대응) */}
+              {market === 'US' && (
+                <div style={{
+                  border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999',
+                  backgroundColor: theme === 'dark' ? '#1f2937' : 'white',
+                  padding: '8px',
+                  borderRadius: '8px',
+                }}>
+                  <h4 style={{
+                    fontSize: '12px',
+                    fontWeight: 'bold',
+                    marginBottom: '6px',
+                    borderBottom: theme === 'dark' ? '1px solid #4b5563' : '1px solid #ddd',
+                    paddingBottom: '4px',
+                    color: theme === 'dark' ? '#93c5fd' : '#1d4ed8',
+                  }}>미국주식 투자조건</h4>
+
+                  <div style={{
+                    marginBottom: 8,
+                    padding: 6,
+                    borderRadius: 6,
+                    border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #e5e7eb',
+                    fontSize: 11,
+                    color: theme === 'dark' ? '#f3f4f6' : '#111827',
+                  }}>
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>주문 설정</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 10px' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        매수가격
+                        <select
+                          value={buyPriceSettings.매수가격옵션}
+                          onChange={(e) => setBuyPriceSettings(prev => ({ ...prev, 종목별매수가격설정실행: true, 매수가격옵션: e.target.value as '시장가' | '지정가' }))}
+                          style={{ flex: 1, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit' }}
+                        >
+                          <option value="지정가">지정가</option>
+                          <option value="시장가">시장가</option>
+                        </select>
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        매도가격
+                        <select
+                          value={profitType === 'market' ? '시장가' : '지정가'}
+                          onChange={(e) => {
+                            const v = e.target.value === '시장가' ? 'market' : 'limit'
+                            setProfitType(v)
+                            setLossType(v)
+                          }}
+                          style={{ flex: 1, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit' }}
+                        >
+                          <option value="시장가">시장가</option>
+                          <option value="지정가">지정가</option>
+                        </select>
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        익절(%)
+                        <input type="number" step={0.1} value={profitTarget} onChange={(e) => setProfitTarget(Number(e.target.value))}
+                          style={{ width: 72, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        손절(%)
+                        <input type="number" step={0.1} value={lossLimit} onChange={(e) => setLossLimit(Number(e.target.value))}
+                          style={{ width: 72, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px 10px', fontSize: '11px', color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      종목당 최대 투자금액($)
+                      <input type="number" min={1} value={amountPerStock} onChange={(e) => setAmountPerStock(clampAmount(Number(e.target.value), 'US'))}
+                        style={{ width: 72, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      최대 보유 종목 수
+                      <input type="number" min={1} max={50} value={maxSimultaneousBuy} onChange={(e) => setMaxSimultaneousBuy(Math.max(1, Number(e.target.value) || 1))}
+                        style={{ width: 56, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      손절 몇회 이상 종목 매수금지
+                      <input type="number" min={0} max={10} value={usStopLossLimit} onChange={(e) => setUsStopLossLimit(Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
+                        title="0이면 제한 없음" style={{ width: 48, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      종목당 최소 주가($)
+                      <input type="number" min={0} step={0.1} value={usMinStockPrice} onChange={(e) => setUsMinStockPrice(Math.max(0, Number(e.target.value) || 0))}
+                        style={{ width: 64, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      종목당 최대 주가($)
+                      <input type="number" min={0} step={0.1} value={usMaxStockPrice} onChange={(e) => setUsMaxStockPrice(Math.max(0, Number(e.target.value) || 0))}
+                        title="0이면 제한 없음" style={{ width: 64, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <input type="checkbox" checked={usOneTradePerSymbol} onChange={(e) => setUsOneTradePerSymbol(e.target.checked)} />
+                      종목당 1회만 거래
+                    </label>
+                  </div>
+
+                  <div style={{ marginTop: 8, fontSize: 11, color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                      <input type="checkbox" checked={usHighestPriceAutoSell} onChange={(e) => setUsHighestPriceAutoSell(e.target.checked)} />
+                      최고가 대비 하락 시 자동 매도
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 22 }}>
+                      최고가 대비 하락률(%)
+                      <input type="number" min={0.5} max={50} step={0.5} value={usHighestPriceDropPct} disabled={!usHighestPriceAutoSell}
+                        onChange={(e) => setUsHighestPriceDropPct(Math.max(0.5, Number(e.target.value) || 0.5))}
+                        style={{ width: 56, padding: '2px 4px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', textAlign: 'right' }} />
+                    </label>
+                  </div>
+
+                  <div style={{ marginTop: 8, fontSize: 11, color: theme === 'dark' ? '#f3f4f6' : '#111827' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                      <input type="checkbox" checked={usUseOnlyWatchlist} onChange={(e) => setUsUseOnlyWatchlist(e.target.checked)} />
+                      지정한 종목만 매매
+                    </label>
+                    <div style={{ display: 'flex', gap: 4, marginBottom: 4 }}>
+                      <input
+                        type="text"
+                        value={usWatchInput}
+                        onChange={(e) => setUsWatchInput(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addUsWatchSymbols(usWatchInput) } }}
+                        placeholder="종목코드 (예: AAPL,NVDA)"
+                        disabled={!usUseOnlyWatchlist}
+                        style={{ flex: 1, padding: '2px 6px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #999', backgroundColor: theme === 'dark' ? '#374151' : 'white', color: 'inherit', fontSize: 11 }}
+                      />
+                      <button type="button" disabled={!usUseOnlyWatchlist} onClick={() => addUsWatchSymbols(usWatchInput)}
+                        style={{ padding: '2px 8px', borderRadius: 6, border: 'none', backgroundColor: '#2563eb', color: 'white', fontSize: 11, cursor: 'pointer' }}>추가</button>
+                      <button type="button" disabled={!usUseOnlyWatchlist || usWatchSymbols.length === 0}
+                        onClick={() => setUsWatchSymbols([])}
+                        style={{ padding: '2px 8px', borderRadius: 6, border: 'none', backgroundColor: '#6b7280', color: 'white', fontSize: 11, cursor: 'pointer' }}>전체삭제</button>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, minHeight: 28 }}>
+                      {usWatchSymbols.map(sym => (
+                        <button key={sym} type="button" onClick={() => setUsWatchSymbols(prev => prev.filter(s => s !== sym))}
+                          title="클릭 시 삭제"
+                          style={{ padding: '1px 6px', borderRadius: 6, border: theme === 'dark' ? '1px solid #4b5563' : '1px solid #d1d5db', backgroundColor: theme === 'dark' ? '#374151' : '#f3f4f6', color: 'inherit', fontSize: 10, cursor: 'pointer' }}>
+                          {sym} ×
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ fontSize: 9, color: theme === 'dark' ? '#9ca3af' : '#6b7280', marginTop: 2 }}>쉼표로 구분해 여러 개 입력 가능</div>
+                  </div>
+                </div>
+              )}
 
               {/* 매수/매도 가격지정 */}
               <div style={{ 

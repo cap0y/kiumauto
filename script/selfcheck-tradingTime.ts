@@ -1,6 +1,6 @@
 // 매매시간/단계별 익절 로직 셀프체크: npx tsx script/selfcheck-tradingTime.ts
 import assert from 'assert'
-import { hmsToSec, secInRange, pad2, stepSellTier, MARKET_TIME_PRESETS, type StepThresholds } from '../client/src/utils/tradingTime'
+import { hmsToSec, secInRange, pad2, stepSellTier, MARKET_TIME_PRESETS, isNearSessionEnd, type StepThresholds } from '../client/src/utils/tradingTime'
 
 const t: StepThresholds = { 익절1: 5, 익절2: 10, 익절3: 20, 익절4: 35, 손절: -5 }
 
@@ -39,32 +39,39 @@ assert.deepEqual(sold, [10, 41, 10, 20])
 assert.equal(qty, 19)
 
 // 4. 시장별 매매시간 프리셋
-// 미국 정규장은 한국시간 22:30~05:00 이라 자정을 넘는다.
+// 미국장(프리마켓 포함) 한국시간 18:00~06:45 이라 자정을 넘는다.
 {
   const us = MARKET_TIME_PRESETS.US
   const from = hmsToSec(us.startHour, us.startMinute)
   const to = hmsToSec(us.endHour, us.endMinute, us.endSecond)
 
-  assert.deepEqual([us.startHour, us.startMinute], [22, 30])
-  assert.deepEqual([us.endHour, us.endMinute], [5, 0])
+  assert.deepEqual([us.startHour, us.startMinute], [18, 0])
+  assert.deepEqual([us.endHour, us.endMinute], [6, 45])
 
   // 장중
+  assert.equal(secInRange(hmsToSec(19, 0), from, to), true, '저녁 19시는 미국 장중')
   assert.equal(secInRange(hmsToSec(23, 0), from, to), true, '밤 23시는 미국 장중')
   assert.equal(secInRange(hmsToSec(2, 0), from, to), true, '새벽 2시는 미국 장중')
-  assert.equal(secInRange(hmsToSec(4, 59), from, to), true, '04:59는 장중')
+  assert.equal(secInRange(hmsToSec(6, 44), from, to), true, '06:44는 장중')
   // 장외
-  assert.equal(secInRange(hmsToSec(5, 0), from, to), false, '05:00은 마감')
-  assert.equal(secInRange(hmsToSec(22, 29), from, to), false, '22:29는 개장 전')
+  assert.equal(secInRange(hmsToSec(6, 45), from, to), false, '06:45은 마감')
+  assert.equal(secInRange(hmsToSec(17, 59), from, to), false, '17:59는 개장 전')
   assert.equal(secInRange(hmsToSec(12, 0), from, to), false, '낮 12시는 미국 장외')
 
-  // 매수정지 구간(04:30~05:00)은 장 안에 포함돼야 한다
+  // 매수정지 구간(06:40~06:45)은 장 안에 포함돼야 한다
   const pauseFrom = hmsToSec(us.pause!.startHour, us.pause!.startMinute)
   const pauseTo = hmsToSec(us.pause!.endHour, us.pause!.endMinute)
-  assert.equal(secInRange(hmsToSec(4, 45), pauseFrom, pauseTo), true)
-  assert.equal(secInRange(hmsToSec(4, 45), from, to), true, '정지 구간은 매매 구간 내부')
+  assert.equal(secInRange(hmsToSec(6, 42), pauseFrom, pauseTo), true)
+  assert.equal(secInRange(hmsToSec(6, 42), from, to), true, '정지 구간은 매매 구간 내부')
 
-  // 전량매도 시각(04:30)은 마감 전이어야 한다
-  assert.equal(us.dropSellHour < us.endHour, true)
+  // 전량매도 시각(06:40)은 마감 직전
+  assert.equal(us.dropSellHour, 6)
+  assert.equal(us.dropSellMinute, 40)
+
+  // 종료 5분전 청산 판정
+  assert.equal(isNearSessionEnd(hmsToSec(6, 40), 6, 45), true, '06:40은 청산 구간')
+  assert.equal(isNearSessionEnd(hmsToSec(6, 50), 6, 45), true, '06:50은 유예 청산')
+  assert.equal(isNearSessionEnd(hmsToSec(23, 0), 6, 45), false, '23:00은 청산 아님')
 }
 
 // 국내 프리셋은 기존 기본값을 유지한다

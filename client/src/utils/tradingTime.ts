@@ -41,19 +41,36 @@ export const MARKET_TIME_PRESETS: Record<'KR' | 'US', TradingTimeRange> = {
     dropSellMinute: 0,
     openBuy: { startHour: 9, startMinute: 0, endHour: 9, endMinute: 5 },
   },
-  // 미국 정규장 22:30 ~ 05:00 (한국시간, 자정 넘김)
-  // 장 마감 30분 전(04:30)부터는 신규 매수를 멈춘다.
+  // 미국(프리마켓 포함) 한국시간 18:00 ~ 06:45 (KIS 설정과 동일, 자정 넘김)
+  // 종료 5분 전(06:40)부터 매수 정지·청산.
   US: {
-    startHour: 22,
-    startMinute: 30,
-    endHour: 5,
-    endMinute: 0,
+    startHour: 18,
+    startMinute: 0,
+    endHour: 6,
+    endMinute: 45,
     endSecond: 0,
-    pause: { startHour: 4, startMinute: 30, endHour: 5, endMinute: 0 },
-    dropSellHour: 4,
-    dropSellMinute: 30,
-    openBuy: { startHour: 22, startMinute: 30, endHour: 22, endMinute: 35 },
+    pause: { startHour: 6, startMinute: 40, endHour: 6, endMinute: 45 },
+    dropSellHour: 6,
+    dropSellMinute: 40,
+    openBuy: { startHour: 18, startMinute: 0, endHour: 18, endMinute: 30 },
   },
+}
+
+/** 종료 시각 기준 N분 전 ~ 유예(분) 후인지 (자정 넘김 대응) */
+export function isNearSessionEnd(
+  nowSec: number,
+  endHour: number,
+  endMinute: number,
+  endSecond = 0,
+  preMinutes = 5,
+  graceMinutes = 30
+): boolean {
+  const endSec = hmsToSec(endHour, endMinute, endSecond)
+  let diffSec = endSec - nowSec
+  if (diffSec > 12 * 3600) diffSec -= 86400
+  if (diffSec < -12 * 3600) diffSec += 86400
+  const mins = diffSec / 60
+  return mins <= preMinutes && mins >= -graceMinutes
 }
 
 export interface StepThresholds {
