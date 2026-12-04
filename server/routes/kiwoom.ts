@@ -43,9 +43,11 @@ router.post('/connect', async (req: Request, res: Response) => {
     await kiwoomService.connect(apiHost, appkey, secretkey)
 
     // REST API 연결 성공 후 WebSocket도 자동 연결 시도
+    // 시장을 지정하면 그 시장 소켓으로 붙는다 (키움은 세션 1개라 하나만 유지)
+    const market: 'KR' | 'US' = String(req.body.market || '').toUpperCase() === 'US' ? 'US' : 'KR'
     try {
-      await kiwoomService.connectWebSocket()
-      console.log('[WebSocket] 자동 연결 성공')
+      await kiwoomService.connectWebSocket(market)
+      console.log(`[WebSocket] 자동 연결 성공 (${market})`)
     } catch (wsError: any) {
       console.warn('[WebSocket] 자동 연결 실패 (나중에 수동 연결 가능):', wsError.message)
     }
@@ -113,11 +115,12 @@ router.post('/websocket/connect', async (req: Request, res: Response) => {
       })
     }
 
-    await kiwoomService.connectWebSocket()
+    const market: 'KR' | 'US' = String(req.body?.market || '').toUpperCase() === 'US' ? 'US' : 'KR'
+    await kiwoomService.connectWebSocket(market)
 
     res.json({
       success: true,
-      message: 'WebSocket 실시간 시세 연결 성공'
+      message: `WebSocket 실시간 시세 연결 성공 (${market})`
     })
   } catch (error: any) {
     console.error('WebSocket 연결 오류:', error)
@@ -142,14 +145,29 @@ router.post('/websocket/register', async (req: Request, res: Response) => {
     }
 
     const kiwoomService = getKiwoom(req)
-    if (!kiwoomService.isWebSocketConnected()) {
+    if (!kiwoomService.isConnected()) {
       return res.status(400).json({
         success: false,
-        error: 'WebSocket이 연결되지 않았습니다'
+        error: '키움증권 API에 먼저 연결해주세요'
       })
     }
 
-    kiwoomService.registerRealTimeStocks(codes)
+    // 등록할 종목의 시장을 판별한다 (키움은 세션 1개라 국내/미국 중 하나만 유지)
+    const targetMarket: 'KR' | 'US' = codes.some((c: any) => /^\d{6}$/.test(String(c))) ? 'KR' : 'US'
+
+    // 해당 시장 소켓이 없으면 여기서 연결한다.
+    // (클라이언트가 등록을 먼저 호출하면 400만 반복되고 시세가 시작되지 않는다)
+    try {
+      await kiwoomService.connectWebSocket(targetMarket)
+    } catch (error: any) {
+      return res.status(503).json({
+        success: false,
+        error: 'WebSocket 연결 실패',
+        detail: error.message,
+      })
+    }
+
+    kiwoomService.registerRealTimeStocks(codes, Boolean(req.body.reset))
 
     res.json({
       success: true,

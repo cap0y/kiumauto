@@ -37,6 +37,13 @@ export class KiwoomWebSocketService {
   // 등록된 실시간 항목을 기억한다. 연결이 끊겼다 돌아오면 이걸로 다시 등록해야
   // 시세가 영구히 끊기지 않는다 (서버 재시작·네트워크 단절 후 복구용).
   private registrations: Map<string, { items: Set<string>; types: Set<string> }> = new Map()
+
+  // 미국주식 실시간: 경로(/api/us/websocket)와 item 형식이 달라 소켓을 분리한다.
+  private usSocket: WebSocket | null = null
+  private usLoggedIn: boolean = false
+  private usToken: string | null = null
+  private usReconnectAttempts: number = 0
+  private usRegistrations: Map<string, { items: Map<string, string>; types: Set<string> }> = new Map()
   /**
    * R10001(동일 앱키 중복 접속)로 밀려난 상태.
    * 이때 재연결하면 상대를 다시 끊고, 상대도 재연결해 서로 끊는 무한 핑퐁이 된다.
@@ -44,6 +51,8 @@ export class KiwoomWebSocketService {
    */
   private displaced: boolean = false
   private displacedCallback: ((message: string) => void) | null = null
+  // 실시간 수신 진단용 카운터
+  private recentTickCount: number = 0
 
   // 사용자(계좌)별로 독립 인스턴스를 만든다. 계정이 다르면 시세 등록도 분리돼야 한다.
   constructor() {}
@@ -81,7 +90,6 @@ export class KiwoomWebSocketService {
     this.config = { socketUrl, accessToken }
     // 사용자가 직접 연결을 요청했으므로 밀려난 상태를 해제한다
     this.displaced = false
-
     return new Promise((resolve, reject) => {
       try {
         console.log(`[WebSocket] 연결 시도: ${socketUrl}`)
@@ -221,6 +229,24 @@ export class KiwoomWebSocketService {
               // 정상적으로 데이터가 흐르면 연결이 안정된 것으로 보고 백오프를 리셋한다.
               // (로그인 직후 리셋하면 R10001 핑퐁에서 3초 고정 반복이 된다)
               this.reconnectAttempts = 0
+
+              // 실시간 수신 진단: 타입별 수신 건수를 남긴다.
+              // (등록은 성공했는데 데이터가 안 오는 경우를 구분하기 위해)
+              const types = (response.data || []).map((d: any) => d?.type).filter(Boolean)
+              const summary = types.reduce((acc: Record<string, number>, t: string) => {
+                acc[t] = (acc[t] || 0) + 1
+                return acc
+              }, {})
+              this.recentTickCount++
+              if (this.recentTickCount <= 3 || this.recentTickCount % 50 === 0) {
+                console.log(
+                  `[WebSocket] REAL 수신 ${this.recentTickCount}건 — 타입:`,
+                  JSON.stringify(summary),
+                  '첫 항목:',
+                  JSON.stringify(response.data?.[0]?.values ? { type: response.data[0].type, item: response.data[0].item, v10: response.data[0].values['10'], v12: response.data[0].values['12'] } : null)
+                )
+              }
+
               // 콜백 함수들 호출
               this.dataCallbacks.forEach((callback) => {
                 try {
@@ -315,6 +341,50 @@ export class KiwoomWebSocketService {
   }
 
   /**
+   * 미국주식 실시간 등록 (type FE — 실시간 체결가)
+   *
+   * ⚠️ 미국 실시간은 경로가 `/api/us/websocket`으로 다르고,
+   *    item이 [{ jmcode, stex_tp }] 형식이다.
+   *    국내 경로(/api/dostk/websocket)에 '0B'로 등록하면 return_code=0이지만
+   *    데이터가 오지 않는다.
+   */
+  registerUsRealTime(
+    items: Array<{ jmcode: string; stex_tp: string }>,
+    types: string[] = ['FE'],
+    grpNo: string = '10',
+    refresh: string = '1'
+  ): void {
+    // 재연결 복구용으로 기억한다 (item은 객체이므로 문자열 키로 보관)
+    const group = this.usRegistrations.get(grpNo) || { items: new Map<string, string>(), types: new Set<string>() }
+    if (refresh === '0') group.items.clear()
+    items.forEach((it) => group.items.set(it.jmcode, it.stex_tp))
+    types.forEach((type) => group.types.add(type))
+    this.usRegistrations.set(grpNo, group)
+
+    if (!this.usLoggedIn) {
+      console.warn('[WebSocket] 미국 WebSocket 로그인 전이라 등록을 보류합니다. (재연결 시 자동 등록)')
+      return
+    }
+
+    this.sendUsMessage({
+      trnm: 'REG',
+      grp_no: grpNo,
+      refresh,
+      data: [{ item: items, type: types }],
+    })
+    console.log(`[WebSocket/US] 실시간 등록: grp=${grpNo}, ${items.length}개 종목, type=${types.join(',')}`)
+  }
+
+  /** 미국 WebSocket 메시지 전송 */
+  sendUsMessage(message: any): void {
+    if (this.usSocket && this.usSocket.readyState === WebSocket.OPEN) {
+      this.usSocket.send(JSON.stringify(message))
+    } else {
+      console.warn('[WebSocket/US] 미국 WebSocket이 연결되지 않았습니다.')
+    }
+  }
+
+  /**
    * 재연결 후 기억해둔 등록을 복구한다.
    * 이게 없으면 끊겼다 돌아온 뒤로는 시세가 영구히 오지 않는다.
    */
@@ -387,10 +457,189 @@ export class KiwoomWebSocketService {
   }
 
   /**
+   * 미국주식 실시간 WebSocket 연결 (/api/us/websocket)
+   * LOGIN → (로그인 성공 시) 기억해둔 등록 복구
+   */
+  async connectUs(socketUrl: string, accessToken: string, tokenProvider?: () => Promise<string>): Promise<void> {
+    if (this.usSocket && this.usLoggedIn) {
+      console.log('[WebSocket/US] 이미 연결되어 있습니다.')
+      return
+    }
+
+    this.usToken = accessToken
+    if (tokenProvider) this.usTokenProvider = tokenProvider
+    // 새 연결 요청이므로 '중복 접속으로 종료됨' 플래그를 해제한다
+    this.usUsDisplaced = false
+
+    return new Promise((resolve, reject) => {
+      try {
+        console.log(`[WebSocket/US] 연결 시도: ${socketUrl}`)
+        this.usSocket = new WebSocket(socketUrl)
+        const settle = { done: false }
+
+        this.usSocket.on('open', () => {
+          console.log('[WebSocket/US] 서버와 연결되었습니다.')
+          this.sendUsMessage({ trnm: 'LOGIN', token: accessToken })
+        })
+
+        this.usSocket.on('error', (error) => {
+          console.error('[WebSocket/US] 연결 오류:', error)
+          this.usLoggedIn = false
+          if (!settle.done) {
+            settle.done = true
+            reject(error)
+          }
+        })
+
+        this.usSocket.on('close', () => {
+          console.log('[WebSocket/US] 연결이 종료되었습니다.')
+          this.usLoggedIn = false
+          if (this.usUsDisplaced) {
+            console.log('[WebSocket/US] 중복 접속으로 종료되어 자동 재연결을 건너뜁니다.')
+            return
+          }
+          if (!this.usSocketUrl) return
+          const delay = Math.min(3000 * Math.pow(2, this.usReconnectAttempts), 30000)
+          this.usReconnectAttempts++
+          setTimeout(() => {
+            if (!this.usLoggedIn && this.usSocketUrl) {
+              void this.connectUs(this.usSocketUrl, this.usToken || accessToken).catch(() => undefined)
+            }
+          }, delay)
+        })
+
+        this.usSocket.on('message', (raw: WebSocket.Data) => {
+          try {
+            const msg: any = JSON.parse(raw.toString())
+
+            if (msg.trnm === 'PING') {
+              this.sendUsMessage(msg)
+              return
+            }
+
+            if (msg.trnm === 'LOGIN') {
+              if (msg.return_code !== 0) {
+                console.error('[WebSocket/US] 로그인 실패:', msg.return_msg)
+                if (!settle.done) {
+                  settle.done = true
+                  reject(new Error(msg.return_msg || '미국 WebSocket 로그인 실패'))
+                }
+                return
+              }
+              console.log('[WebSocket/US] 로그인 성공')
+              this.usLoggedIn = true
+              this.usReconnectAttempts = 0
+              this.usSocketUrl = socketUrl
+              this.replayUsRegistrations()
+              if (!settle.done) {
+                settle.done = true
+                resolve()
+              }
+              return
+            }
+
+            // SYSTEM: R10001 이면 다른 곳에서 접속한 것 → 재연결 금지
+            if (msg.trnm === 'SYSTEM') {
+              if (String(msg.code) === 'R10001') {
+                this.usUsDisplaced = true
+                console.error('[WebSocket/US] 동일 앱키로 다른 곳에서 접속해 종료되었습니다. 자동 재연결을 중단합니다.')
+              }
+              return
+            }
+
+            if (msg.trnm === 'REG') {
+              if (msg.return_code === 0) {
+                console.log('[WebSocket/US] 실시간 등록 성공')
+              } else {
+                console.error('[WebSocket/US] 실시간 등록 실패:', msg.return_msg)
+              }
+              return
+            }
+
+            if (msg.trnm === 'REAL') {
+              this.usReconnectAttempts = 0
+              const first = msg.data?.[0]
+              if (this.usTickCount++ < 3 || this.usTickCount % 50 === 0) {
+                console.log(
+                  `[WebSocket/US] REAL 수신 ${this.usTickCount}건 — type:`,
+                  first?.type,
+                  'item:',
+                  first?.item,
+                  'v10:',
+                  first?.values?.['10'],
+                  'v12:',
+                  first?.values?.['12']
+                )
+              }
+              // 국내 콜백과 동일하게 전달 (클라이언트는 type으로 구분)
+              this.dataCallbacks.forEach((callback) => {
+                try {
+                  callback(msg)
+                } catch (error) {
+                  console.error('[WebSocket/US] 콜백 실행 오류:', error)
+                }
+              })
+            }
+          } catch (error) {
+            console.error('[WebSocket/US] 메시지 파싱 오류:', error)
+          }
+        })
+      } catch (error) {
+        console.error('[WebSocket/US] 연결 생성 오류:', error)
+        reject(error)
+      }
+    })
+  }
+
+  private usTokenProvider: (() => Promise<string>) | null = null
+  private usSocketUrl: string | null = null
+  private usUsDisplaced: boolean = false
+  private usTickCount: number = 0
+
+  /** 연결 복구 시 기억해둔 미국 등록을 다시 올린다 */
+  private replayUsRegistrations(): void {
+    if (this.usRegistrations.size === 0) return
+    this.usRegistrations.forEach((group, grpNo) => {
+      const items = Array.from(group.items.entries()).map(([jmcode, stex_tp]) => ({ jmcode, stex_tp }))
+      const types = Array.from(group.types)
+      if (items.length === 0 || types.length === 0) return
+      this.sendUsMessage({ trnm: 'REG', grp_no: grpNo, refresh: '0', data: [{ item: items, type: types }] })
+      console.log(`[WebSocket/US] 등록 복구: grp=${grpNo}, ${items.length}개 종목`)
+    })
+  }
+
+  /**
    * 연결 상태 확인
    */
   isConnected(): boolean {
     return this.connected && this.loggedIn && this.websocket?.readyState === WebSocket.OPEN
+  }
+
+  /** 미국 실시간 연결 상태 */
+  isUsConnected(): boolean {
+    return this.usLoggedIn && this.usSocket?.readyState === WebSocket.OPEN
+  }
+
+  /**
+   * 미국 실시간 소켓만 닫는다.
+   * 키움은 계좌당 세션이 1개라, 국내로 전환할 때 반드시 이걸 닫아야
+   * 서로 R10001로 끊는 일이 없다.
+   */
+  disconnectUs(): void {
+    // 자동 재연결이 되살리지 않도록 displaced로 표시한 뒤 닫는다
+    this.usUsDisplaced = true
+    this.usLoggedIn = false
+    if (this.usSocket) {
+      this.usSocket.removeAllListeners()
+      try {
+        this.usSocket.close()
+      } catch {
+        // 이미 닫힘
+      }
+      this.usSocket = null
+    }
+    this.usSocketUrl = null
+    console.log('[WebSocket/US] 연결 종료 (시장 전환)')
   }
 
   /** 중복 접속(R10001)으로 밀려났는지 */

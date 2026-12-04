@@ -25,6 +25,37 @@ const fmtMoneyByMarket = (value: number | undefined | null, market?: 'KR' | 'US'
     ? `$${(Number(value) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     : `${(Number(value) || 0).toLocaleString()}원`
 
+/** 종목당 매수금액: 국내(원) / 미국(USD) */
+const AMOUNT_BY_MARKET = {
+  KR: {
+    default: 50000,
+    min: 10000,
+    max: 100_000_000,
+    step: 10000,
+    presets: [100000, 500000, 1000000, 2000000, 5000000] as number[],
+    unit: '원',
+  },
+  US: {
+    default: 100,
+    min: 1,
+    max: 100_000,
+    step: 1,
+    presets: [50, 100, 500, 1000, 5000] as number[],
+    unit: 'USD',
+  },
+} as const
+
+const clampAmount = (value: number, m: 'KR' | 'US') => {
+  const cfg = AMOUNT_BY_MARKET[m]
+  if (!Number.isFinite(value)) return cfg.default
+  return Math.min(cfg.max, Math.max(cfg.min, value))
+}
+
+const formatAmountPreset = (amount: number, m: 'KR' | 'US') => {
+  if (m === 'US') return `$${amount.toLocaleString('en-US')}`
+  return amount >= 1000000 ? `${amount / 1000000}백만원` : `${amount / 10000}만원`
+}
+
 // 타입 선언 (process.env 및 NodeJS 타입 지원)
 declare namespace NodeJS {
   interface Timeout {}
@@ -267,23 +298,31 @@ const Hms = ({ h, m, s, onH, onM, onS, theme, disabled = false }: {
 )
 
 // 차트 컴포넌트
-const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true, market }: { 
+function StockChart({ code, period, isConnected, stockInfo, isSelected = true, market }: { 
   code: string, 
   period: string, 
   isConnected: boolean,
   stockInfo?: DetectedStock | null,
   isSelected?: boolean, // 선택된 종목인지 여부
   market?: 'KR' | 'US' // 해외주식이면 'US'
-}) => {
+}) {
   const { connected } = useKiwoomStore() // 연결 상태 직접 확인
   const { theme } = useThemeStore() // 테마 상태 가져오기
+
+  // 조회 불가 종목(1903 등)은 폴링을 멈춘다.
+  // 3초마다 실패를 반복하면 요청 한도를 잡아먹어 화면 전체가 느려진다.
+  const [pollingStopped, setPollingStopped] = useState(false)
+  useEffect(() => {
+    // 종목/기간이 바뀌면 다시 시도한다
+    setPollingStopped(false)
+  }, [code, period, market])
   
   const { data: candles = [], isLoading, error } = useQuery(
     ['candle', code, period, market],
     () => kiwoomApi.getCandle(code, period, '', '', market),
     {
-      enabled: (isConnected || connected) && !!code && isSelected, // 선택한 종목에 대해서만 조회
-      refetchInterval: isSelected ? 3000 : false, // 3초마다 갱신 (실시간에 가깝게)
+      enabled: (isConnected || connected) && !!code && isSelected && !pollingStopped, // 선택한 종목에 대해서만 조회
+      refetchInterval: isSelected && !pollingStopped ? 3000 : false, // 3초마다 갱신 (실시간에 가깝게)
       // 요청 한도 초과(429)는 서버 큐가 간격을 벌리므로 곧 회복된다. 이전 차트를 유지하고 재시도한다.
       keepPreviousData: true,
       retry: (failureCount: number, err: any) => {
@@ -300,10 +339,17 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true, m
       onError: (err: any) => {
         // 에러 처리
         const status = err.response?.status || err.status
+        const message = String(err.response?.data?.detail || err.response?.data?.error || err.message || '')
+
+        // 재시도해도 결과가 같은 오류면 폴링을 멈춘다 (1903 종목없음, 4xx 등)
+        if (status !== 429 && (status === 400 || status === 404 || message.includes('1903'))) {
+          setPollingStopped(true)
+        }
+
         if (process.env.NODE_ENV === 'development') {
           console.error(`[차트 컴포넌트] 종목코드: ${code}, 기간: ${period}, 에러:`, {
             status,
-            message: err.response?.data?.error || err.message
+            message
           })
         }
       },
@@ -364,7 +410,31 @@ const StockChart = ({ code, period, isConnected, stockInfo, isSelected = true, m
       
       return (
         <div style={{ padding: '20px', textAlign: 'center', color: '#ef4444' }}>
-          차트 데이터 조회 실패: {errorMessage || '알 수 없는 오류'}
+          <div style={{ marginBottom: '8px' }}>
+            차트 데이터 조회 실패: {errorMessage || '알 수 없는 오류'}
+          </div>
+          {pollingStopped && (
+            <>
+              <div style={{ fontSize: '11px', color: theme === 'dark' ? '#9ca3af' : '#6b7280', marginBottom: '8px' }}>
+                이 종목은 조회가 불가능해 자동 갱신을 멈췄습니다 (상장폐지·거래정지·거래소 불일치 등)
+              </div>
+              <button
+                onClick={() => setPollingStopped(false)}
+                style={{
+                  padding: '4px 12px',
+                  fontSize: '11px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  backgroundColor: '#2563eb',
+                  color: 'white',
+                  fontWeight: 600,
+                }}
+              >
+                다시 시도
+              </button>
+            </>
+          )}
         </div>
       )
     }
@@ -1664,6 +1734,11 @@ const AutoTrading = () => {
             mergedHoldingStocks.forEach(holdingStock => {
               const exists = updated.find(s => s.code === holdingStock.code)
               if (!exists && holdingStock.quantity > 0) {
+                // 현재 시장과 코드 형태가 맞는 종목만 추가한다
+                const isKr = /^\d{6}$/.test(String(holdingStock.code))
+                const matchesMarket = marketRef.current === 'US' ? !isKr : isKr
+                if (!matchesMarket) return
+
                 updated.push({
                   code: holdingStock.code,
                   name: holdingStock.name,
@@ -2216,8 +2291,12 @@ const AutoTrading = () => {
         restoredCodes.add(savedItem.종목코드)
         
         // 새로운 종목 정보 생성 (계좌에 있지만 detectedStocks에 없는 경우)
+        // 종목코드로 시장을 판별한다. 전역 market을 쓰면 국내 코드가 미국 목록에 섞여
+        // 차트·시세 조회가 1903(종목 정보 없음)으로 실패한다.
+        const savedCode = String(savedItem.종목코드 || '')
+        const savedMarket: 'KR' | 'US' = /^\d{6}$/.test(savedCode) ? 'KR' : 'US'
         const newStock: DetectedStock = {
-          code: savedItem.종목코드,
+          code: savedCode,
           name: savedItem.종목명,
           price: 0, // 복원 시에는 가격 정보가 없으므로 0으로 설정 (계좌 조회 시 업데이트됨)
           change: 0,
@@ -2234,6 +2313,8 @@ const AutoTrading = () => {
           isBollingerBuy: savedItem.볼린저매수여부,
           isBreakoutBuy: savedItem.돌파매수여부,
           isPatternBuy: savedItem.패턴매수여부,
+          market: savedMarket,
+          currency: savedMarket === 'US' ? 'USD' : 'KRW',
         }
         
         restoredStocks.push(newStock)
@@ -2596,7 +2677,7 @@ const AutoTrading = () => {
           
           // 서버에 WebSocket 연결 요청 (키움증권 WebSocket 연결)
           try {
-            await kiwoomApi.connectWebSocket()
+            await kiwoomApi.connectWebSocket(marketRef.current)
             console.log('[실시간 시세] 키움 WebSocket 연결 완료')
           } catch (error: any) {
             console.error('[실시간 시세] 서버 WebSocket 연결 실패:', error.message)
@@ -2622,11 +2703,13 @@ const AutoTrading = () => {
             if (message.type === 'realtime' && message.data?.trnm === 'REAL' && message.data?.data) {
               // 실제 데이터가 오면 스트림이 살아 있음을 기록 (폴링 주기 판단용)
               webSocketAliveRef.current = true
+              lastRealTickRef.current = Date.now()
               message.data.data.forEach((item: any) => {
-                // 0B: 주식체결(시세), 00: 내 계좌 주문체결 — FID 의미가 다르다
-                if ((item.type === '00' || item.type === '0B') && item.values && item.item) {
+                // 0B: 국내 주식체결, FE: 미국 실시간 체결가, 00: 내 계좌 주문체결
+                // 세 타입 모두 FID 10(현재가)/11/12/13을 같은 의미로 쓴다.
+                if ((item.type === '00' || item.type === '0B' || item.type === 'FE') && item.values && item.item) {
                   // 주식체결 데이터 파싱
-                  const code = item.item
+                  const code = String(item.item).trim().toUpperCase()
                   const values = item.values
                   
                   // FID 값 파싱 (키움증권 실시간 시세 필드)
@@ -2658,9 +2741,9 @@ const AutoTrading = () => {
                     console.log(`[체결 정보 파싱] 종목코드: ${code}, 주문상태: ${orderStatus}, 주문수량: ${orderQuantity}, 체결수량: ${filledQuantity}, 실제체결수량: ${actualFilledQuantity}, 미체결수량: ${unfilledQuantity}, 체결가: ${executedPrice}, 주문구분: ${orderType} ${orderOption}`)
                   }
 
-                  // 시세(현재가/등락률/거래량) 갱신은 0B(주식체결)일 때만 한다.
+                  // 시세(현재가/등락률/거래량) 갱신은 시세 타입(0B/FE)일 때만 한다.
                   // 00(주문체결)에는 등락률·누적거래량이 없어 0으로 덮어쓰게 된다.
-                  const isMarketTick = item.type === '0B'
+                  const isMarketTick = item.type === '0B' || item.type === 'FE'
 
                   if (isMarketTick && currentPrice > 0 && isMounted) {
                     // 검색된 종목 업데이트
@@ -3191,15 +3274,43 @@ const AutoTrading = () => {
 
     // 서버가 재시작되면 서버측 등록 상태는 비는데 클라이언트 캐시는 남아 있게 된다.
     // 연결이 새로 성립하면 캐시를 버리고 전체를 다시 등록한다.
-    if (registeredSessionRef.current !== connectedSessionKey) {
+    const isNewConnection = registeredSessionRef.current !== connectedSessionKey
+    if (isNewConnection) {
       registeredSessionRef.current = connectedSessionKey
       registeredCodesRef.current.clear()
     }
+    let didReset = !isNewConnection
 
     const sync = () => {
-      const codes = detectedStocksRef.current.map(s => s.code)
+      // 현재 시장에 맞는 종목만 실시간 등록한다.
+      // (국내 코드가 미국 세션에 섞이면 1903 오류·불필요한 REG가 발생한다)
+      const activeMarket = marketRef.current
+      const codes = detectedStocksRef.current
+        .filter((s) => {
+          const isKr = /^\d{6}$/.test(String(s.code))
+          return activeMarket === 'US' ? !isKr : isKr
+        })
+        .map(s => s.code)
+
+      // 연결이 새로 성립했으면 서버 등록 상태가 비었으므로 전체를 reset으로 올린다
+      if (isNewConnection && !didReset) {
+        didReset = true
+        if (codes.length > 0) {
+          codes.forEach(code => registeredCodesRef.current.add(code))
+          kiwoomApi.registerRealTimeStocks(codes, true).catch((error) => {
+            didReset = false
+            codes.forEach(code => registeredCodesRef.current.delete(code))
+            console.error('[실시간 시세] 전체 등록 실패:', error.message)
+          })
+        }
+        return
+      }
+
       const newCodes = codes.filter(code => !registeredCodesRef.current.has(code))
       if (newCodes.length === 0) return
+
+      // 이미 등록된 종목은 다시 보내지 않는다.
+      // 5초마다 전체를 refresh='0'으로 재등록하면 REG 요청 한도(105110)를 넘긴다.
       newCodes.forEach(code => registeredCodesRef.current.add(code))
       kiwoomApi.registerRealTimeStocks(newCodes).catch((error) => {
         // 실패하면 다음 주기에 다시 시도할 수 있도록 기록을 되돌린다
@@ -3212,7 +3323,6 @@ const AutoTrading = () => {
     const id = window.setInterval(sync, 5000)
     return () => window.clearInterval(id)
   }, [isConnected, connected, connectedSessionKey])
-
   // 체결된 주문의 종목코드를 실시간 시세에 등록
   useEffect(() => {
     if (!isConnected || !connected) return
@@ -3549,6 +3659,15 @@ const AutoTrading = () => {
   // 계좌당 세션이 1개뿐이라 모바일/PC 동시 접속 시 한쪽이 끊긴다.
   // 끊긴 동안에는 REST 폴링 주기를 앞당겨 등락률을 계속 갱신한다.
   const webSocketAliveRef = useRef(true)
+  // 마지막으로 실제 시세(REAL)를 받은 시각.
+  // WS가 '연결됨'이어도 장 마감·등록 누락이면 데이터가 오지 않으므로
+  // 연결 여부가 아니라 '데이터가 흐르는지'로 판단한다.
+  const lastRealTickRef = useRef(0)
+
+  // 시장 선택값의 최신 사본. 실시간 등록 effect가 의존성 배열에 market을 넣으면
+  // 시장을 바꿀 때마다 재등록 타이머가 새로 생기므로 ref로 읽는다.
+  const marketRef = useRef<'KR' | 'US'>('KR')
+  marketRef.current = market
   
   useEffect(() => {
     if (!isConnected || !connected || detectedStocks.length === 0) {
@@ -3560,18 +3679,19 @@ const AutoTrading = () => {
     let isFetching = false // 이전 조회가 끝나기 전에 겹쳐 실행되지 않도록
 
     const updateStocksFromChartData = async () => {
-      if (!isMounted || detectedStocks.length === 0 || isFetching) {
+      // 클로저에 갇힌 옛 배열 대신 최신 목록을 ref에서 읽는다
+      const current = detectedStocksRef.current
+      if (!isMounted || current.length === 0 || isFetching) {
         return
       }
 
-      // 조건검색 직후에는 차트 데이터 조회를 지연시켜 API 제한 방지.
-      // 단 시가/고가가 아직 없는 종목이 있으면 짧게만 기다린다 (표가 '-'로 남지 않도록).
+      // 조건검색 직후 과도한 동시 요청을 피하기 위한 최소 지연.
+      // 예전엔 30초를 기다렸는데, 그동안 표 가격이 멈춰 있어 "실시간이 아니다"처럼 보였다.
       const timeSinceLastSearch = Date.now() - lastSearchTimeRef.current
-      const needsOpenHigh = detectedStocks.some(s => !s.openPrice || !s.highPrice)
-      const waitMs = needsOpenHigh ? 3000 : 30000
+      const waitMs = 1000
       if (timeSinceLastSearch < waitMs) {
         if (process.env.NODE_ENV === 'development') {
-          console.log(`[차트 갱신] 조건검색 직후 대기 중 (${Math.ceil((waitMs - timeSinceLastSearch) / 1000)}초 남음)`)
+          console.log(`[가격 갱신] 조건검색 직후 대기 중 (${Math.ceil((waitMs - timeSinceLastSearch) / 1000)}초 남음)`)
         }
         return
       }
@@ -3580,8 +3700,19 @@ const AutoTrading = () => {
         isFetching = true
         // 검색된 종목들의 최신 가격만 필요하므로 다종목 시세(ka10095)로 한 번에 조회한다.
         // 종목별 현재가(ka10001)를 반복하면 서버 TR 큐 간격 때문에 수십 초가 걸린다.
-        const codes = detectedStocks.map(s => s.code)
-        const prices = await kiwoomApi.getMultipleStockPrices(codes, market)
+        const activeMarket = marketRef.current
+        // 현재 시장 종목만 조회한다 (국내 코드가 미국 API로 나가면 실패한다)
+        const codes = current
+          .filter((s) => {
+            const isKr = /^\d{6}$/.test(String(s.code))
+            return activeMarket === 'US' ? !isKr : isKr
+          })
+          .map(s => s.code)
+        if (codes.length === 0) {
+          isFetching = false
+          return
+        }
+        const prices = await kiwoomApi.getMultipleStockPrices(codes, activeMarket)
 
         if (isMounted && prices.length > 0) {
           const priceMap = new Map<string, any>(prices.map((p: any) => [p.code, p]))
@@ -3640,11 +3771,13 @@ const AutoTrading = () => {
     const timeoutId = window.setTimeout(() => {
       updateStocksFromChartData()
 
-      // 폴링 주기: WebSocket이 살아 있으면 30초(보조), 끊겼으면 5초(주 수단).
-      // 키움은 계좌당 WebSocket 세션이 1개뿐이라 모바일·PC 동시 접속 시 한쪽이 끊긴다.
-      // 그때도 REST 폴링으로 등락률이 계속 갱신되도록 주기를 앞당긴다.
+      // 폴링 주기: 실제 실시간 시세가 흐르면 30초(보조), 아니면 3초(주 수단).
+      // '연결됨'만 보고 30초에 머물면, 등록 누락·장외·밀려남 상태에서
+      // 화면이 오래 멈춘 것처럼 보인다. 마지막 REAL 수신 시각으로 판단한다.
+      const WS_TICK_FRESH_MS = 15000 // 15초 안에 실제 시세를 받았으면 살아있는 것으로 본다
       const scheduleNext = () => {
-        const interval = webSocketAliveRef.current ? 30000 : 5000
+        const hasLiveTicks = Date.now() - lastRealTickRef.current < WS_TICK_FRESH_MS
+        const interval = hasLiveTicks ? 30000 : 3000
         intervalId = window.setTimeout(() => {
           if (!isMounted) return
           updateStocksFromChartData()
@@ -3652,7 +3785,7 @@ const AutoTrading = () => {
         }, interval) as unknown as number
       }
       scheduleNext()
-    }, 4000) // 첫 실행은 4초 후 (시가/고가 보강 대기)
+    }, 1000) // 첫 실행은 1초 후 (조건검색 직후 과도한 동시 요청만 피한다)
 
     return () => {
       isMounted = false
@@ -3897,11 +4030,15 @@ const AutoTrading = () => {
   }
 
   // 검색 직후 시가/고가 보강: 순위정보 API는 시가/고가를 주지 않으므로
-  // 다종목 시세(ka10095)로 한 번 채워 표에 '-'가 남지 않게 한다.
+  // 다종목 시세로 한 번 채워 표에 '-'가 남지 않게 한다.
+  // 미국주식은 배치 API가 없어 25종목이면 수 초가 걸린다. 화면을 막지 않도록
+  // 실패해도 조용히 넘어가고(이후 3초 폴링이 채움), 한 번에 보내는 수를 제한한다.
+  const ENRICH_BATCH = 20
   const enrichOpenHigh = async (codes: string[]) => {
     if (codes.length === 0) return
+    const targets = codes.slice(0, ENRICH_BATCH)
     try {
-      const prices = await kiwoomApi.getMultipleStockPrices(codes, market)
+      const prices = await kiwoomApi.getMultipleStockPrices(targets, market)
       if (!prices || prices.length === 0) return
       const map = new Map<string, any>(prices.map((p: any) => [p.code, p]))
       setDetectedStocks(prev => prev.map(s => {
@@ -4015,8 +4152,19 @@ const AutoTrading = () => {
 
   // 조건식 검색 결과로 목록을 교체하되, 수동 추가 종목은 유지한다
   const applyConditionResults = (newStocks: DetectedStock[]) => {
+    const activeMarket = marketRef.current
+    const matchesMarket = (code: string) => {
+      const isKr = /^\d{6}$/.test(String(code))
+      return activeMarket === 'US' ? !isKr : isKr
+    }
+
     setDetectedStocks(prev => {
-      const manual = prev.filter(s => s.detectedCondition === '수동추가')
+      // 수동 추가·계좌보유 종목은 유지하되, 현재 시장과 코드 형태가 맞는 것만 남긴다.
+      // (국내 모드에서 추가한 종목이 미국 목록에 섞이면 차트·시세가 1903으로 실패한다)
+      const manual = prev.filter(
+        s => (s.detectedCondition === '수동추가' || s.detectedCondition === '계좌보유종목')
+          && matchesMarket(s.code)
+      )
       const codes = new Set(newStocks.map(s => s.code))
       return [...manual.filter(s => !codes.has(s.code)), ...newStocks]
     })
@@ -4024,23 +4172,26 @@ const AutoTrading = () => {
 
   // 시작 버튼 클릭
   const handleStart = async () => {
+    // 클릭 즉시 반응을 준다 (검색이 오래 걸릴 때 "먹통"처럼 보이는 것을 방지)
     const enabledConditions = conditions.filter(c => c.enabled)
     if (enabledConditions.length === 0) {
       addLog('조건식을 최소 1개 이상 선택해주세요', 'error')
+      toast.error('조건식을 1개 이상 선택하세요')
       return
     }
 
     if (!selectedAccount) {
-      addLog('계좌를 선택해주세요', 'error')
+      addLog('계좌를 선택해주세요 (계좌 조회가 끝나지 않았을 수 있습니다)', 'error')
+      toast.error('계좌를 먼저 선택하세요')
       return
     }
 
+    addLog(`[자동매매 시작] ${market === 'US' ? '미국' : '국내'} 조건식 ${enabledConditions.length}개로 검색 중...`, 'info')
+
     try {
-      addLog('조건식 검색 시작...', 'info')
-      
       // 웹 기반 조건식 검색 실행 (market='US'면 미국주식 순위정보로 발굴)
       const result = await kiwoomApi.searchCondition(conditions, market)
-      
+
       if (result.success && result.stocks && result.stocks.length > 0) {
         // 검색된 종목 추가
         // 자동매매 시작 시점의 가격과 등락률을 저장
@@ -4086,15 +4237,17 @@ const AutoTrading = () => {
           addLog(`선택된 종목 ${updatedWatchlist.length}개 업데이트`, 'info')
         }
         
-        addLog(`${result.stocks.length}개 종목 검색 완료 (차트 데이터는 30초 후부터 조회됩니다)`, 'success')
+        addLog(`${result.stocks.length}개 종목 검색 완료`, 'success')
       } else {
-        addLog('검색된 종목이 없습니다', 'warning')
+        addLog('검색된 종목이 없습니다 (조건식을 바꾸거나 잠시 후 다시 시도)', 'warning')
       }
 
       setIsRunning(true)
       addLog('자동매매 시작', 'success')
     } catch (error: any) {
-      addLog(`자동매매 시작 실패: ${error.message}`, 'error')
+      const detail = error?.response?.data?.detail || error?.message || '알 수 없는 오류'
+      addLog(`자동매매 시작 실패: ${detail}`, 'error')
+      toast.error(`자동매매 시작 실패: ${detail}`)
     }
   }
 
@@ -4107,7 +4260,9 @@ const AutoTrading = () => {
   // 분봉 데이터 가져오기
   const getCandleData = async (code: string): Promise<CandleData[]> => {
     try {
-      const candles = await kiwoomApi.getCandle(code, 'min', '', '', market)
+      // 종목코드로 시장을 판별한다 (전략은 검색된 종목에만 쓰이지만, 국내/미국 혼용 대비)
+      const stockMarket = /^\d{6}$/.test(code) ? 'KR' : 'US'
+      const candles = await kiwoomApi.getCandle(code, 'min', '', '', stockMarket)
       if (!candles || candles.length === 0) {
         return []
       }
@@ -5232,14 +5387,17 @@ const AutoTrading = () => {
       
       // 예수금 체크 (매수 가능 여부 확인) - 경고만 표시하고 계속 진행
       if (accountInfoData?.deposit !== undefined && accountInfoData?.deposit !== null) {
-        const depositStr = String(accountInfoData.deposit).trim()
-        const availableDeposit = depositStr ? parseInt(depositStr, 10) : 0
+        const depositStr = String(accountInfoData.deposit).trim().replace(/,/g, '')
+        // 미국주식 예수금은 소수점(USD)이므로 parseFloat 사용
+        const availableDeposit = depositStr
+          ? (market === 'US' ? parseFloat(depositStr) : parseInt(depositStr, 10))
+          : 0
         const minimumRequired = amountPerStock // 최소 1종목 매수 금액
         
-        console.log(`[예수금 확인] 예수금: ${availableDeposit.toLocaleString()}원, 종목당 투자금액: ${amountPerStock.toLocaleString()}원`)
+        console.log(`[예수금 확인] 예수금: ${fmtMoneyByMarket(availableDeposit, market)}, 종목당 투자금액: ${fmtMoneyByMarket(amountPerStock, market)}`)
         
         if (isNaN(availableDeposit) || availableDeposit < minimumRequired) {
-          addLog(`[예수금 경고] 예수금이 부족할 수 있습니다. (예수금: ${availableDeposit.toLocaleString()}원, 최소 필요: ${minimumRequired.toLocaleString()}원)`, 'warning')
+          addLog(`[예수금 경고] 예수금이 부족할 수 있습니다. (예수금: ${fmtMoneyByMarket(availableDeposit, market)}, 최소 필요: ${fmtMoneyByMarket(minimumRequired, market)})`, 'warning')
           console.log(`[자동매매] 예수금이 부족할 수 있지만 매수 시도는 계속합니다 (서버에서 최종 판단)`)
           // 경고만 표시하고 계속 진행 (서버에서 실제 예수금 체크)
         }
@@ -5370,18 +5528,18 @@ const AutoTrading = () => {
                 
                 // 주문 수량 계산 상세 로그
                 console.log(`[주문 수량 계산] ${stock.name}:`, {
-                  투자금액: `${investmentAmount.toLocaleString()}원`,
+                  투자금액: fmtMoneyByMarket(investmentAmount, market),
                   수수료율: `${(feeRate * 100).toFixed(2)}%`,
-                  수수료제외금액: `${availableAmount.toLocaleString()}원`,
-                  현재가: `${buyPrice.toLocaleString()}원`,
-                  주문가격: `${orderPrice.toLocaleString()}원`,
+                  수수료제외금액: fmtMoneyByMarket(availableAmount, market),
+                  현재가: fmtMoneyByMarket(buyPrice, market),
+                  주문가격: fmtMoneyByMarket(orderPrice, market),
                   계산된수량: `${quantity}주`,
-                  총주문금액: `${(quantity * orderPrice).toLocaleString()}원`,
+                  총주문금액: fmtMoneyByMarket(quantity * orderPrice, market),
                 })
                 
                 if (quantity <= 0) {
                   console.log(`[자동매수] ${stock.name}: 수량이 0 이하로 건너뜀 (수량: ${quantity}, 투자금액: ${investmentAmount}, 주문가격: ${orderPrice})`)
-                  addLog(`[자동매수 건너뜀] ${stock.name}: 수량 부족 (투자금액: ${investmentAmount.toLocaleString()}원, 주문가격: ${orderPrice.toLocaleString()}원)`, 'warning')
+                  addLog(`[자동매수 건너뜀] ${stock.name}: 수량 부족 (투자금액: ${fmtMoneyByMarket(investmentAmount, market)}, 주문가격: ${fmtMoneyByMarket(orderPrice, market)})`, 'warning')
                   continue
                 }
 
@@ -7106,8 +7264,17 @@ const AutoTrading = () => {
       const saved = localStorage.getItem('watchlistStocks')
       if (saved) {
         const parsed = JSON.parse(saved)
-        setWatchlistStocks(parsed)
-        addLog(`선택된 종목 ${parsed.length}개 불러옴`, 'info')
+        // 저장된 시장과 코드 형태가 맞는 종목만 복원한다.
+        // (국내 코드가 미국 모드에 섞이면 차트·시세가 1903 오류로 계속 실패한다)
+        const savedMarket = localStorage.getItem('kiwoom_market') === 'US' ? 'US' : 'KR'
+        const compatible = (Array.isArray(parsed) ? parsed : []).filter((s: any) => {
+          const isKr = /^\d{6}$/.test(String(s?.code || ''))
+          return savedMarket === 'US' ? !isKr : isKr
+        })
+        setWatchlistStocks(compatible)
+        if (compatible.length > 0) {
+          addLog(`선택된 종목 ${compatible.length}개 불러옴`, 'info')
+        }
       }
     } catch (error) {
       console.error('선택된 종목 로드 오류:', error)
@@ -7126,12 +7293,22 @@ const AutoTrading = () => {
   // localStorage에서 매매설정 로드
   useEffect(() => {
     try {
-      const savedAmountPerStock = localStorage.getItem('amountPerStock')
+      const savedMarket = localStorage.getItem('kiwoom_market') === 'US' ? 'US' : 'KR'
+      const marketKey = `amountPerStock_${savedMarket}`
+      let savedAmountPerStock = localStorage.getItem(marketKey)
+      // 구버전 단일 키 마이그레이션 (국내 금액으로만 복원)
+      if (!savedAmountPerStock && savedMarket === 'KR') {
+        savedAmountPerStock = localStorage.getItem('amountPerStock')
+      }
       if (savedAmountPerStock) {
         const parsed = Number(savedAmountPerStock)
         if (!isNaN(parsed) && parsed > 0) {
-          setAmountPerStock(parsed)
+          setAmountPerStock(clampAmount(parsed, savedMarket))
+        } else {
+          setAmountPerStock(AMOUNT_BY_MARKET[savedMarket].default)
         }
+      } else {
+        setAmountPerStock(AMOUNT_BY_MARKET[savedMarket].default)
       }
       const savedMaxSimultaneousBuy = localStorage.getItem('maxSimultaneousBuy')
       if (savedMaxSimultaneousBuy) {
@@ -7357,6 +7534,7 @@ const AutoTrading = () => {
   useEffect(() => {
     try {
       localStorage.setItem('amountPerStock', amountPerStock.toString())
+      localStorage.setItem(`amountPerStock_${market}`, amountPerStock.toString())
       localStorage.setItem('maxSimultaneousBuy', maxSimultaneousBuy.toString())
       localStorage.setItem('tradeLimitPerStock', tradeLimitPerStock.toString())
       localStorage.setItem('maxDailyStocks', maxDailyStocks.toString())
@@ -7414,7 +7592,7 @@ const AutoTrading = () => {
       console.error('매매설정 저장 오류:', error)
     }
   }, [
-    amountPerStock, maxSimultaneousBuy, tradeLimitPerStock, maxDailyStocks, feePercent, buyPriceSettings,
+    market, amountPerStock, maxSimultaneousBuy, tradeLimitPerStock, maxDailyStocks, feePercent, buyPriceSettings,
     startHour, startMinute, endHour, endMinute, endSecond, dropSellTime, dropSellStartHour, dropSellStartMinute, dropSellEndSecond,
     pauseBuyEnabled, pauseStartHour, pauseStartMinute, pauseEndHour, pauseEndMinute, stepProfit,
     profitTarget, profitType, lossLimit, lossType, lossPriceOffset,
@@ -8291,6 +8469,14 @@ const AutoTrading = () => {
                         checked={market === m}
                         disabled={isRunning}
                         onChange={() => {
+                          // 현재 시장 금액을 따로 보관해 두고, 전환 시장 금액으로 교체
+                          localStorage.setItem(`amountPerStock_${market}`, String(amountPerStock))
+                          const savedNext = localStorage.getItem(`amountPerStock_${m}`)
+                          const nextAmount = savedNext
+                            ? clampAmount(Number(savedNext), m)
+                            : AMOUNT_BY_MARKET[m].default
+                          setAmountPerStock(nextAmount)
+
                           setMarket(m)
                           setDetectedStocks([])
                           setWatchlistStocks([])
@@ -8301,8 +8487,8 @@ const AutoTrading = () => {
                           localStorage.setItem('kiwoom_market', m)
                           addLog(
                             m === 'US'
-                              ? '시장 변경: 미국주식 (NASDAQ/NYSE/AMEX) — 매매시간 22:30~05:00 자동 적용'
-                              : '시장 변경: 국내주식 (KRX) — 매매시간 09:00~15:19 자동 적용',
+                              ? `시장 변경: 미국주식 — 매매시간 22:30~05:00, 종목당 매수금액 ${fmtMoneyByMarket(nextAmount, 'US')}`
+                              : `시장 변경: 국내주식 — 매매시간 09:00~15:19, 종목당 매수금액 ${fmtMoneyByMarket(nextAmount, 'KR')}`,
                             'info'
                           )
                         }}
@@ -9197,7 +9383,9 @@ const AutoTrading = () => {
                   isConnected={connected}
                   stockInfo={liveStock}
                   isSelected={true} // 선택된 종목이므로 true
-                  market={market}
+                  // 전역 시장 선택이 아니라 '그 종목'의 시장을 쓴다.
+                  // (미국 선택 상태에서 국내 종목을 열면 미국 API로 나가 실패한다)
+                  market={liveStock.market || (/^\d{6}$/.test(liveStock.code) ? 'KR' : 'US')}
                 />
               </div>
               )
@@ -10714,7 +10902,7 @@ const AutoTrading = () => {
                   fontWeight: 'bold',
                   borderRadius: '6px'
                 }}>
-                  종목당 매수금액 설정
+                  종목당 매수금액 설정 ({market === 'US' ? 'USD' : '원'})
                 </div>
                 <table style={{ width: '100%', fontSize: '11px' }}>
                   <tbody>
@@ -10738,26 +10926,22 @@ const AutoTrading = () => {
                             type="number"
                             value={amountPerStock}
                             onChange={(e) => {
+                              const cfg = AMOUNT_BY_MARKET[market]
                               const value = Number(e.target.value)
-                              if (value >= 10000 && value <= 100000000) {
+                              if (value >= cfg.min && value <= cfg.max) {
                                 setAmountPerStock(value)
-                              } else if (value < 10000) {
-                                setAmountPerStock(10000)
-                              } else if (value > 100000000) {
-                                setAmountPerStock(100000000)
+                              } else if (value < cfg.min) {
+                                setAmountPerStock(cfg.min)
+                              } else if (value > cfg.max) {
+                                setAmountPerStock(cfg.max)
                               }
                             }}
                             onBlur={(e) => {
-                              const value = Number(e.target.value)
-                              if (value < 10000) {
-                                setAmountPerStock(10000)
-                              } else if (value > 100000000) {
-                                setAmountPerStock(100000000)
-                              }
+                              setAmountPerStock(clampAmount(Number(e.target.value), market))
                             }}
-                            min={10000}
-                            max={100000000}
-                            step={10000}
+                            min={AMOUNT_BY_MARKET[market].min}
+                            max={AMOUNT_BY_MARKET[market].max}
+                            step={AMOUNT_BY_MARKET[market].step}
                             style={{ 
                               flex: 1, 
                               padding: '2px 4px', 
@@ -10768,13 +10952,13 @@ const AutoTrading = () => {
                               fontSize: '11px',
                               borderRadius: '8px'
                             }}
-                            placeholder="10000원 이상"
+                            placeholder={market === 'US' ? '$1 이상' : '10000원 이상'}
                           />
                           <span style={{ 
                             fontSize: '10px', 
                             color: theme === 'dark' ? '#9ca3af' : '#666', 
                             whiteSpace: 'nowrap' 
-                          }}>원</span>
+                          }}>{AMOUNT_BY_MARKET[market].unit}</span>
                         </div>
                         <div style={{ 
                           fontSize: '9px', 
@@ -10782,12 +10966,12 @@ const AutoTrading = () => {
                           marginBottom: '4px', 
                           textAlign: 'right' 
                         }}>
-                          현재: {amountPerStock.toLocaleString()}원 (최소: 10,000원, 최대: 100,000,000원)
+                          현재: {fmtMoneyByMarket(amountPerStock, market)} (최소: {fmtMoneyByMarket(AMOUNT_BY_MARKET[market].min, market)}, 최대: {fmtMoneyByMarket(AMOUNT_BY_MARKET[market].max, market)})
                         </div>
                         <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '4px' }}>
-                          {[100000, 500000, 1000000, 2000000, 5000000].map((amount) => (
+                          {AMOUNT_BY_MARKET[market].presets.map((amount) => (
                             <button
-                              key={amount}
+                              key={`${market}-${amount}`}
                               onClick={() => {
                                 setAmountPerStock(amount)
                               }}
@@ -10815,7 +10999,7 @@ const AutoTrading = () => {
                                 }
                               }}
                             >
-                              {amount >= 1000000 ? `${amount / 1000000}백만원` : `${amount / 10000}만원`}
+                              {formatAmountPreset(amount, market)}
                             </button>
                           ))}
                         </div>

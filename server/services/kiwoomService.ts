@@ -79,10 +79,19 @@ const MINUTE_SCOPE: Record<string, string> = {
 }
 
 // 미국주식 차트 TR (분/일만 제공 — 틱은 usa06010이지만 분봉으로 갈음한다)
-const US_CHART_TR: Record<string, { trId: string; timeField: string }> = {
-  tick: { trId: 'usa06011', timeField: 'dt' },
-  min: { trId: 'usa06011', timeField: 'dt' },
-  day: { trId: 'usa06012', timeField: 'dt' },
+// 미국주식 차트 TR
+// usa06011(분봉)은 tic_scope가 필수이고, 응답 시간 필드는 cntr_tm(ET, YYYYMMDDHHmmss).
+// usa06012(일봉)는 dt(YYYYMMDD). 두 TR의 필드가 다르므로 분리한다.
+const US_CHART_TR: Record<string, { trId: string; timeField: string; needsTicScope: boolean }> = {
+  min: { trId: 'usa06011', timeField: 'cntr_tm', needsTicScope: true },
+  tick: { trId: 'usa06011', timeField: 'cntr_tm', needsTicScope: true },
+  day: { trId: 'usa06012', timeField: 'dt', needsTicScope: false },
+}
+
+// 미국주식 분봉 주기 (usa06011 tic_scope)
+const US_MINUTE_SCOPE: Record<string, string> = {
+  min: '1', '1': '1', '3': '3', '5': '5', '10': '10',
+  '15': '15', '30': '30', '40': '40', '60': '60', '120': '120',
 }
 
 // 미국주식 순위정보 (usa20910 = 전일대비 등락률상위 주식/업종)
@@ -130,8 +139,12 @@ export class KiwoomService {
   // 실시간 등록한 종목을 누적 추적한다. 매 등록마다 전체 목록을 다시 보내야
   // refresh='0'(기존 해지)으로 인해 이전 종목 시세가 끊기지 않는다.
   private registeredRealtimeCodes: Set<string> = new Set()
+  // 미국 실시간 등록 종목 (경로·타입이 달라 국내와 분리)
+  private registeredUsRealtimeCodes: Set<string> = new Set()
   // 미국주식 티커 → 거래소(ND/NY/NA) 캐시. 거래소를 틀리면 시세·주문이 거부된다.
   private usExchangeCache: Map<string, UsExchange> = new Map()
+  // 현재 WebSocket 연결에서 시세 등록을 이미 올렸는지 (재연결 판별용)
+  private wsRegisteredOnConnect: boolean = false
   // TR별 마지막 호출 시각과 큐. 모의투자는 ka10080 같은 TR의 유량이 1(초당 1회)이라
   // 같은 TR의 병렬 호출을 직렬화해야 429가 나지 않는다. 다른 TR은 서로 막지 않는다.
   private trLastCall: Map<string, number> = new Map()
@@ -510,7 +523,10 @@ export class KiwoomService {
 
   /**
    * 티커의 거래소코드를 구한다 (ND/NY/NA).
-   * 종목리스트에 없으면 ND→NY→NA 순으로 시세를 찔러보고 성공한 거래소를 기억한다.
+   *
+   * 주의: 순위정보에 실린 stex_tp는 실제 거래소와 다를 수 있다.
+   * (워런트·신규상장·거래정지 종목에서 흔하다)
+   * 그래서 캐시값도 '후보'로만 쓰고, 조회가 실패하면 다른 거래소를 재시도한다.
    */
   async resolveUsExchange(code: string): Promise<UsExchange> {
     const ticker = String(code || '').trim().toUpperCase()
@@ -521,7 +537,19 @@ export class KiwoomService {
     const found = this.usExchangeCache.get(ticker)
     if (found) return found
 
+    const probed = await this.probeUsExchange(ticker)
+    if (probed) return probed
+
+    throw new Error(`미국주식 거래소를 찾을 수 없습니다: ${ticker} (NASDAQ/NYSE/AMEX 확인 필요)`)
+  }
+
+  /**
+   * ND→NY→NA 순으로 실제 조회가 되는 거래소를 찾는다.
+   * 캐시·순위정보의 거래소가 틀렸을 때의 복구 경로로도 쓴다.
+   */
+  private async probeUsExchange(ticker: string, skip?: UsExchange): Promise<UsExchange | null> {
     for (const exchange of US_EXCHANGES) {
+      if (exchange === skip) continue
       try {
         const data = await this.request('/api/us/mrkcond', 'usa20100', { stex_tp: exchange, stk_cd: ticker })
         if (data && Math.abs(this.num(data.cur_prc)) > 0) {
@@ -532,15 +560,25 @@ export class KiwoomService {
         // 다음 거래소 시도
       }
     }
-
-    throw new Error(`미국주식 거래소를 찾을 수 없습니다: ${ticker} (NASDAQ/NYSE/AMEX 확인 필요)`)
+    return null
   }
 
   /** 미국주식 현재가 (usa20100) */
   async getUsCurrentPrice(code: string, exchange?: UsExchange): Promise<any> {
     const ticker = String(code || '').trim().toUpperCase()
-    const stexTp = exchange || (await this.resolveUsExchange(ticker))
-    const data = await this.request('/api/us/mrkcond', 'usa20100', { stex_tp: stexTp, stk_cd: ticker })
+    let stexTp = exchange || (await this.resolveUsExchange(ticker))
+
+    let data: any
+    try {
+      data = await this.request('/api/us/mrkcond', 'usa20100', { stex_tp: stexTp, stk_cd: ticker })
+    } catch (error: any) {
+      // 1903 = 거래소구분 불일치. 캐시·순위정보의 거래소가 틀렸을 수 있다.
+      if (!String(error.message || '').includes('1903')) throw error
+      const probed = await this.probeUsExchange(ticker, stexTp)
+      if (!probed) throw error
+      stexTp = probed
+      data = await this.request('/api/us/mrkcond', 'usa20100', { stex_tp: stexTp, stk_cd: ticker })
+    }
 
     return {
       code: data.stk_cd || ticker,
@@ -555,15 +593,34 @@ export class KiwoomService {
       고가: Math.abs(this.num(data.high_pric)),
       저가: Math.abs(this.num(data.low_pric)),
       전일종가: Math.abs(this.num(data.base_close_pric)),
+      // 클라이언트(표·시가/고가 보강)가 쓰는 별칭.
+      // usa20100은 장 시작 전이면 open/high가 빈 값이므로 0으로 두고
+      // 전일종가(base_close_pric)로 대체 표시한다.
+      openPrice: Math.abs(this.num(data.open_pric)),
+      highPrice: Math.abs(this.num(data.high_pric)),
+      prevClose: Math.abs(this.num(data.base_close_pric)),
     }
   }
 
-  /** 미국주식 여러 종목 현재가 (배치 API가 없어 순차 조회 — TR 큐가 간격을 보장) */
+  /** 미국주식 여러 종목 현재가 (배치 API 없음 — 거래소 캐시를 먼저 채워 호출 수를 줄인다) */
   async getUsMultipleCurrentPrices(codes: string[]): Promise<any[]> {
+    if (!codes || codes.length === 0) return []
+
+    // 거래소 맵을 먼저 한 번 로드한다.
+    // 이게 없으면 종목마다 최대 3회씩 거래소를 탐색해 60초 타임아웃이 난다.
+    await this.loadUsExchangeMap()
+
     const results: any[] = []
-    for (const code of codes) {
-      const price = await this.getUsCurrentPrice(code).catch(() => null)
-      if (price && price.price > 0) results.push(price)
+    // TR 한도(초당 5회)를 넘지 않도록 5개씩 나눠 병렬 조회
+    const BATCH = 5
+    for (let i = 0; i < codes.length; i += BATCH) {
+      const batch = codes.slice(i, i + BATCH)
+      const settled = await Promise.all(
+        batch.map((code) => this.getUsCurrentPrice(code).catch(() => null))
+      )
+      settled.forEach((price) => {
+        if (price && price.price > 0) results.push(price)
+      })
     }
     return results
   }
@@ -571,20 +628,44 @@ export class KiwoomService {
   /** 미국주식 차트 (usa06011 분 / usa06012 일) */
   async getUsCandleData(code: string, period: string = 'min', start: string = ''): Promise<any[]> {
     const ticker = String(code || '').trim().toUpperCase()
-    const stexTp = await this.resolveUsExchange(ticker)
+    // 'day'만 일봉. 나머지(min, 5, 15, 30, 60 등)는 모두 분봉이다.
     const kind = period === 'day' ? 'day' : 'min'
     const spec = US_CHART_TR[kind]
 
-    const body: any = {
-      stex_tp: stexTp,
-      stk_cd: ticker,
-      upd_stkpc_tp: '1',
-      exrt_appl_tp: '0',
+    const buildBody = (exchange: UsExchange) => {
+      const body: any = {
+        stex_tp: exchange,
+        stk_cd: ticker,
+        upd_stkpc_tp: '1',
+        exrt_appl_tp: '0',
+      }
+      // 분봉은 tic_scope가 필수. 빠지면 빈 응답이 온다.
+      if (spec.needsTicScope) {
+        body.tic_scope = US_MINUTE_SCOPE[period] || '1'
+      }
+      const startDt = String(start || '').replace(/[^0-9]/g, '').slice(0, 8)
+      if (startDt) body.strt_dt = startDt
+      return body
     }
-    const startDt = String(start || '').replace(/[^0-9]/g, '').slice(0, 8)
-    if (startDt) body.strt_dt = startDt
 
-    const data = await this.request('/api/us/chart', spec.trId, body)
+    let exchange = await this.resolveUsExchange(ticker)
+
+    let data: any
+    try {
+      data = await this.request('/api/us/chart', spec.trId, buildBody(exchange))
+    } catch (error: any) {
+      // 1903 = 종목 정보 없음(거래소구분 불일치). 순위정보의 거래소가 틀렸을 수 있다.
+      // 다른 거래소로 재시도해 실제 거래소를 찾아낸다.
+      if (!String(error.message || '').includes('1903')) throw error
+
+      console.warn(`[미국주식 차트] ${ticker} 거래소(${exchange}) 불일치 → 다른 거래소 재시도`)
+      const probed = await this.probeUsExchange(ticker, exchange)
+      if (!probed) throw error
+
+      exchange = probed
+      data = await this.request('/api/us/chart', spec.trId, buildBody(exchange))
+    }
+
     const rows: any[] = data?.result_list || []
 
     return rows
@@ -1296,7 +1377,18 @@ export class KiwoomService {
 
   // ───────────────────────────── 실시간 (WebSocket) ─────────────────────────────
 
-  async connectWebSocket(): Promise<void> {
+  /** 현재 실시간 소켓이 국내인지 미국인지 (세션 1개 제약 때문에 하나만 유지) */
+  private activeSocketMarket: 'KR' | 'US' | null = null
+
+  /**
+   * 실시간 WebSocket 연결.
+   *
+   * ⚠️ 키움은 **계좌(토큰)당 WebSocket 세션이 1개**뿐이다.
+   *    국내(/api/dostk/websocket)와 미국(/api/us/websocket)은 경로가 다르지만
+   *    같은 토큰으로 두 개를 동시에 열면 서로를 R10001로 끊어버린다.
+   *    그래서 '현재 시장'에 해당하는 소켓 하나만 유지하고, 시장이 바뀌면 교체한다.
+   */
+  async connectWebSocket(market: 'KR' | 'US' = 'KR'): Promise<void> {
     if (!this.config) {
       throw new Error('키움증권 API에 연결되지 않았습니다')
     }
@@ -1306,26 +1398,45 @@ export class KiwoomService {
       await this.getAccessToken()
     }
 
-    const isMock = this.config.host.includes('mockapi')
-    const socketBase = isMock ? 'wss://mockapi.kiwoom.com:10000' : 'wss://api.kiwoom.com:10000'
-
-    // ⚠️ 여기서 new로 새 인스턴스를 만들면 이미 등록된 실시간 콜백이 죽은 인스턴스에 남는다.
-    //    (onRealTimeData가 먼저 호출되는 경우가 일반적이다)
     if (!this.webSocketService) {
       this.webSocketService = new KiwoomWebSocketService()
     }
 
-    // 이미 연결·로그인돼 있으면 새로 붙이지 않는다
-    if (this.webSocketService.isConnected()) {
+    // 이미 같은 시장 소켓이 살아 있으면 그대로 쓴다
+    const already =
+      market === 'US'
+        ? this.webSocketService.isUsConnected()
+        : this.webSocketService.isConnected()
+    if (already && this.activeSocketMarket === market) {
       return
     }
 
+    if (market === 'US') {
+      await this.connectUsWebSocket()
+      // 반대편 소켓을 닫아 세션을 비켜준다 (키움은 세션 1개)
+      this.webSocketService.disconnect()
+      this.registeredRealtimeCodes.clear()
+      this.activeSocketMarket = 'US'
+      return
+    }
+
+    await this.connectKrWebSocket()
+    // 반대편(미국) 소켓을 닫는다
+    this.webSocketService.disconnectUs()
+    this.registeredUsRealtimeCodes.clear()
+    this.activeSocketMarket = 'KR'
+  }
+
+  /** 국내 실시간 소켓 연결 (/api/dostk/websocket) */
+  private async connectKrWebSocket(): Promise<void> {
+    const isMock = this.config!.host.includes('mockapi')
+    const socketBase = isMock ? 'wss://mockapi.kiwoom.com:10000' : 'wss://api.kiwoom.com:10000'
     // 공식 가이드는 /api/websocket, 구버전 문서는 /api/dostk/websocket → 순차 시도
     const paths = ['/api/websocket', '/api/dostk/websocket']
     let lastError: any = null
     for (const path of paths) {
       try {
-        await this.webSocketService.connect(
+        await this.webSocketService!.connect(
           `${socketBase}${path}`,
           this.accessToken!.token,
           // 재연결 시 항상 유효한 토큰을 받도록 공급자 주입
@@ -1336,14 +1447,49 @@ export class KiwoomService {
             return this.accessToken!.token
           }
         )
+        // 새 연결이므로 서버 등록 상태가 비었다 → 다음 등록은 전체를 새로 올려야 한다
+        this.wsRegisteredOnConnect = false
+        this.registeredRealtimeCodes.clear()
         // 계좌 주문체결(00)은 종목코드 없이 계좌 전체 수신 (grp_no 9는 시세 그룹과 겹치지 않게)
-        this.webSocketService.registerRealTime([''], ['00'], '9', '0')
+        this.webSocketService!.registerRealTime([''], ['00'], '9', '0')
+        this.activeSocketMarket = 'KR'
         return
       } catch (error: any) {
         lastError = error
       }
     }
     throw lastError
+  }
+
+
+  /**
+   * 미국 실시간 소켓만 연결한다 (/api/us/websocket).
+   * 국내와 경로가 달라 별도 소켓이 필요하다.
+   */
+  private async connectUsWebSocket(): Promise<void> {
+    if (!this.config) throw new Error('키움증권 API에 연결되지 않았습니다')
+
+    if (!this.accessToken || this.accessToken.expires_at - 60000 < Date.now()) {
+      await this.getAccessToken()
+    }
+
+    const ws = this.webSocketService || (this.webSocketService = new KiwoomWebSocketService())
+    if (ws.isUsConnected()) return
+
+    const isMock = this.config.host.includes('mockapi')
+    const socketBase = isMock ? 'wss://mockapi.kiwoom.com:10000' : 'wss://api.kiwoom.com:10000'
+
+    await ws.connectUs(
+      `${socketBase}/api/us/websocket`,
+      this.accessToken!.token,
+      async () => {
+        if (!this.accessToken || this.accessToken.expires_at - 60000 < Date.now()) {
+          await this.getAccessToken()
+        }
+        return this.accessToken!.token
+      }
+    )
+    this.activeSocketMarket = 'US'
   }
 
   /** 중복 접속(R10001)으로 밀려났는지 */
@@ -1359,21 +1505,63 @@ export class KiwoomService {
     this.webSocketService.onDisplaced(callback)
   }
 
-  /** 실시간 시세 등록 (0B 주식체결, 100종목/그룹) */
-  registerRealTimeStocks(codes: string[]): void {
-    if (!this.webSocketService || !this.webSocketService.isConnected()) {
+  /** 실시간 시세 등록
+   *
+   * ⚠️ 국내와 미국은 경로·타입·item 형식이 모두 다르다.
+   *   국내: /api/dostk/websocket, type '0B', item ["005930"]
+   *   미국: /api/us/websocket,    type 'FE', item [{jmcode:"NVDA", stex_tp:"ND"}]
+   * 국내 경로에 미국 종목을 '0B'로 넣으면 등록은 성공(return_code=0)하지만
+   * 데이터가 오지 않는다.
+   *
+   * 키움은 REG 요청 건수에 한도가 있어(초과 시 105110),
+   * 이미 등록된 종목은 다시 보내지 않고 신규분만 refresh='1'(누적 추가)로 보낸다.
+   */
+  registerRealTimeStocks(codes: string[], reset = false): void {
+    if (!this.webSocketService) {
       console.warn('[WebSocket] WebSocket이 연결되지 않았습니다.')
       return
     }
 
-    // refresh='0'은 해당 그룹의 기존 등록을 해지한다.
-    // 신규 종목만 보내면서 '0'을 쓰면 이전 종목 시세가 끊기므로,
-    // 누적 목록 전체를 다시 등록한다.
-    codes.filter(Boolean).forEach((code) => this.registeredRealtimeCodes.add(code))
-    const all = Array.from(this.registeredRealtimeCodes)
-    if (all.length === 0) return
+    const requested = codes.filter(Boolean)
 
-    // 키움 실시간 등록 한도는 200종목. 초과분은 오래된 것부터 버린다.
+    // 코드 형태로 시장을 나눈다 (경로·타입이 다름)
+    const krCodes = requested.filter((c) => /^\d{6}$/.test(String(c)))
+    const usCodes = requested
+      .filter((c) => !/^\d{6}$/.test(String(c)))
+      .map((c) => String(c).trim().toUpperCase())
+
+    // 실제로 등록할 시장이 소켓과 다르면 그 시장으로 전환한다.
+    // (키움은 세션 1개라 국내·미국 소켓을 동시에 둘 수 없다)
+    const needUs = usCodes.length > 0
+    const needKr = krCodes.length > 0
+    const targetMarket: 'KR' | 'US' = needUs && !needKr ? 'US' : 'KR'
+
+    if (this.activeSocketMarket !== targetMarket) {
+      void this.connectWebSocket(targetMarket).catch((error: any) => {
+        console.warn(`[WebSocket] ${targetMarket} 소켓 전환 실패:`, error.message)
+      })
+      return // 전환이 끝나면 다음 주기에 등록된다
+    }
+
+    if (reset) {
+      // 연결 직후: 서버 등록 상태가 비어 있으므로 누적 목록을 새로 올린다
+      this.registeredRealtimeCodes.clear()
+      this.registeredUsRealtimeCodes.clear()
+      this.wsRegisteredOnConnect = true
+    }
+
+    if (needKr) this.registerKrRealtime(krCodes, reset)
+    if (needUs) void this.registerUsRealtime(usCodes, reset)
+    this.wsRegisteredOnConnect = true
+  }
+
+  /** 국내 실시간 (0B) — /api/dostk/websocket */
+  private registerKrRealtime(codes: string[], reset: boolean): void {
+    const newCodes = codes.filter((code) => !this.registeredRealtimeCodes.has(code))
+    if (newCodes.length === 0) return
+    newCodes.forEach((code) => this.registeredRealtimeCodes.add(code))
+
+    const all = Array.from(this.registeredRealtimeCodes)
     const MAX_TOTAL = 200
     while (all.length > MAX_TOTAL) {
       const oldest = all.shift()!
@@ -1384,12 +1572,54 @@ export class KiwoomService {
     for (let i = 0; i < all.length; i += MAX_ITEMS_PER_GROUP) {
       const groupCodes = all.slice(i, i + MAX_ITEMS_PER_GROUP)
       const groupNo = String(Math.floor(i / MAX_ITEMS_PER_GROUP) + 1)
-      // 첫 그룹만 '0'(초기화), 이후 그룹은 '1'(누적)
-      this.webSocketService.registerRealTime(groupCodes, ['0B'], groupNo, i === 0 ? '0' : '1')
+      const refresh = i === 0 && reset ? '0' : '1'
+      this.webSocketService!.registerRealTime(groupCodes, ['0B'], groupNo, refresh)
     }
+  }
 
-    // refresh='0'은 그룹 1의 기존 등록을 해지하므로, 누적 목록 전체를 다시 보낸다.
-    // (그룹 9 계좌 주문체결 등록은 그룹이 달라 영향받지 않는다)
+  /**
+   * 미국 실시간 (FE) — /api/us/websocket
+   * item은 [{ jmcode, stex_tp }] 형식이어야 한다.
+   */
+  private async registerUsRealtime(codes: string[], reset: boolean): Promise<void> {
+    const newCodes = codes.filter((code) => !this.registeredUsRealtimeCodes.has(code))
+    if (newCodes.length === 0) return
+
+    // 거래소구분이 필수이므로 맵을 확보한다
+    await this.loadUsExchangeMap()
+
+    // 거래소를 모르는 종목은 등록할 수 없다.
+    // 기록에 남겨두면 다음 시도에서 '이미 등록됨'으로 건너뛰므로 즉시 제거한다.
+    const resolvable = newCodes.filter((code) => this.usExchangeCache.has(code))
+    newCodes
+      .filter((code) => !this.usExchangeCache.has(code))
+      .forEach((code) => this.registeredUsRealtimeCodes.delete(code))
+
+    if (resolvable.length === 0) {
+      console.warn('[WebSocket/US] 등록 가능한 종목이 없습니다 (거래소 미확인)')
+      return
+    }
+    resolvable.forEach((code) => this.registeredUsRealtimeCodes.add(code))
+
+    const items = Array.from(this.registeredUsRealtimeCodes)
+      .map((code) => {
+        const exchange = this.usExchangeCache.get(code)
+        return exchange ? { jmcode: code, stex_tp: exchange } : null
+      })
+      .filter(Boolean) as Array<{ jmcode: string; stex_tp: string }>
+
+    if (items.length === 0) return
+
+    const MAX_ITEMS_PER_GROUP = 100
+    for (let i = 0; i < items.length; i += MAX_ITEMS_PER_GROUP) {
+      const chunk = items.slice(i, i + MAX_ITEMS_PER_GROUP)
+      this.webSocketService!.registerUsRealTime(
+        chunk,
+        ['FE'],
+        String(10 + Math.floor(i / MAX_ITEMS_PER_GROUP)), // 국내 그룹(1·9)과 겹치지 않게
+        i === 0 && reset ? '0' : '1'
+      )
+    }
   }
 
   onRealTimeData(callback: (data: any) => void): () => void {
@@ -1407,5 +1637,12 @@ export class KiwoomService {
 
   isWebSocketConnected(): boolean {
     return this.webSocketService?.isConnected() || false
+  }
+
+  /** 어느 한쪽(국내/미국) 실시간 소켓이라도 살아 있으면 등록을 받는다 */
+  isAnyWebSocketConnected(): boolean {
+    const ws = this.webSocketService
+    if (!ws) return false
+    return ws.isConnected() || ws.isUsConnected()
   }
 }

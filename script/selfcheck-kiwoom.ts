@@ -252,11 +252,70 @@ check('미국 거래소 응답', usPrice.exchange, 'ND')
 // 차트: result_list + 소수점
 const usCandles = await service.getUsCandleData('NVDA', 'day')
 check('미국 일봉 파싱', usCandles[0], { 일자: '20260624', 시가: 200.04, 고가: 203.77, 저가: 199.5, 종가: 201.3612, 거래량: 431663, 전일종가: 200.04 })
+
+// ── 7-c-2. 미국 분봉(usa06011): tic_scope 필수 + 응답 시간필드가 cntr_tm
+// (tic_scope를 빼면 빈 응답, dt를 읽으면 일자가 비어 전부 필터링됐다)
+{
+  const minuteCalls: any[] = []
+  const saved = service.request
+  service.request = async (_e: string, trId: string, body: any) => {
+    minuteCalls.push({ trId, body })
+    if (trId === 'usa06011') {
+      return {
+        result_list: [
+          { cur_prc: '201.3900', trde_qty: '2', open_pric: '201.3900', high_pric: '201.4000', low_pric: '201.3000', cntr_tm: '20260624080800', bus_dt: '20260624' },
+        ],
+        return_code: 0,
+      }
+    }
+    return { return_code: 0 }
+  }
+  const minuteCandles = await service.getUsCandleData('NVDA', '5')
+  service.request = saved
+
+  check('미국 분봉 TR', minuteCalls[0].trId, 'usa06011')
+  check('미국 분봉 tic_scope 전송', minuteCalls[0].body.tic_scope, '5')
+  check('미국 분봉 일자 파싱(cntr_tm)', minuteCandles[0].일자, '20260624080800')
+  check('미국 분봉 종가', minuteCandles[0].종가, 201.39)
+}
 // 잔고: 소수점 단가 + 수량
 const usBalance = await service.getUsBalance()
 check('미국 보유 수량', usBalance.stocks[0].quantity, 395)
 check('미국 매입단가(소수점)', usBalance.stocks[0].purchasePrice, 282.1603)
 check('미국 총손익', usBalance.totalProfit, -1599.6616)
+
+// ── 7-f. 거래소 불일치(1903) 복구
+// 순위정보의 stex_tp가 실제 거래소와 다를 수 있다(워런트·신규상장 등).
+// 캐시된 거래소로 실패하면 다른 거래소로 재시도해 실제 거래소를 찾아야 한다.
+{
+  const retryService = new KiwoomService() as any
+  retryService.connected = true
+  retryService.accessToken = { token: 't', expires_at: Date.now() + 3600_000 }
+
+  // FDVS는 캐시에 ND로 잘못 들어가 있고, 실제로는 NY에만 있다고 가정
+  retryService.usExchangeCache = new Map([['FDVS', 'ND']])
+
+  const attempted: string[] = []
+  retryService.request = async (_endpoint: string, trId: string, body: any) => {
+    if (trId === 'usa20100' || trId === 'usa06011' || trId === 'usa06012') {
+      attempted.push(`${trId}:${body.stex_tp}`)
+      if (body.stex_tp === 'ND') {
+        const err: any = new Error('서비스를 처리하는 중에 오류가 발생했습니다[1903:종목 정보가 없습니다...]')
+        throw err
+      }
+      if (trId === 'usa06012') {
+        return { result_list: [{ cur_prc: '1.5', pred_pre: '+0.1', open_pric: '1.4', high_pric: '1.6', low_pric: '1.3', acc_trde_qty: '100', dt: '20260624' }], return_code: 0 }
+      }
+      return { stex_tp: body.stex_tp, stk_cd: body.stk_cd, cur_prc: '+1.50', pred_pre: '+0.10', flu_rt: '+7.14', acc_trde_qty: '100', return_code: 0 }
+    }
+    return { return_code: 0 }
+  }
+
+  const usCandles2 = await retryService.getUsCandleData('FDVS', 'day')
+  check('1903 후 차트 재시도 성공', usCandles2.length, 1)
+  check('1903 후 NY로 교정', attempted.includes('usa06012:NY'), true)
+  check('교정된 거래소가 캐시에 반영', retryService.usExchangeCache.get('FDVS'), 'NY')
+}
 
 // 주문: 지정가는 trde_tp='00' + ord_uv, 시장가는 '03' + ord_uv 빈값
 usCalls.length = 0
@@ -303,6 +362,42 @@ delete (wsService as any).request
 const sent: any[] = []
 wsService.sendMessage = (message: any) => sent.push(message)
 wsService.loggedIn = true
+
+// ── 7-e. REG 남용 방지: 같은 종목을 반복 등록해도 REG를 다시 보내지 않아야 한다
+// 5초마다 refresh='0'으로 전체 재등록하면 키움 REG 요청 한도(105110)를 넘긴다.
+{
+  const regService = new KiwoomService() as any
+  const ws = new KiwoomWebSocketService() as any
+  ws.sendMessage = (m: any) => sent.push(m)
+  ws.loggedIn = true
+  ws.connected = true
+  ws.isConnected = () => true
+  ws.isUsConnected = () => false
+  regService.webSocketService = ws
+  regService.registeredRealtimeCodes = new Set()
+  // 국내 소켓이 이미 활성인 상태로 맞춘다 (시장 전환 로직을 타지 않게)
+  regService.activeSocketMarket = 'KR'
+
+  sent.length = 0
+
+  // 1회차: 2종목 등록
+  regService.registerRealTimeStocks(['005930', '000660'], true)
+  const firstCount = sent.length
+  check('첫 등록은 REG 전송', firstCount > 0, true)
+
+  // 2회차: 같은 종목만 재요청 → 추가 REG 없음
+  sent.length = 0
+  regService.registerRealTimeStocks(['005930', '000660'])
+  check('중복 종목 재등록 안 함', sent.length, 0)
+
+  // 3회차: 신규 1종목 추가 → 그 1종목만 담아 REG 1건
+  sent.length = 0
+  regService.registerRealTimeStocks(['005930', '000660', '035420'])
+  check('신규 종목만 REG 1건', sent.length, 1)
+  const payload = sent[0].data[0].item
+  check('REG에 신규 종목 포함', payload.includes('035420'), true)
+  check('누적 목록 유지(3종목)', payload.length, 3)
+}
 
 // 시세 그룹 등록
 wsService.registerRealTime(['005930', '000660'], ['0B'], '1', '0')
@@ -443,4 +538,65 @@ if (failures.length > 0) {
   failures.forEach((f) => console.error(' -', f))
   process.exit(1)
 }
-console.log('키움 파싱 점검 통과 (차트·잔고·주문·순위·주문내역·요청한도·WS복구·검색50건)')
+// ── 12. 미국 실시간 등록: 국내(0B)와 경로·타입·item이 다르다
+// 미국은 /api/us/websocket + type FE + item [{jmcode, stex_tp}].
+// 국내 경로에 0B로 보내면 등록은 성공하지만 데이터가 오지 않는다.
+{
+  const ws2 = new KiwoomWebSocketService() as any
+  const usSent: any[] = []
+  ws2.sendUsMessage = (m: any) => usSent.push(m)
+  ws2.usLoggedIn = true
+
+  ws2.registerUsRealTime(
+    [{ jmcode: 'NVDA', stex_tp: 'ND' }, { jmcode: 'AAPL', stex_tp: 'ND' }],
+    ['FE'],
+    '10',
+    '1'
+  )
+
+  check('미국 등록 1건 전송', usSent.length, 1)
+  check('미국 등록 type FE', usSent[0].data[0].type, ['FE'])
+  check('미국 등록 item 형식', usSent[0].data[0].item[0], { jmcode: 'NVDA', stex_tp: 'ND' })
+  check('미국 등록 그룹번호', usSent[0].grp_no, '10')
+
+  // 재연결 복구도 같은 형식을 유지해야 한다
+  usSent.length = 0
+  ws2.replayUsRegistrations()
+  check('미국 등록 복구 1건', usSent.length, 1)
+  check('미국 등록 복구 refresh=0', usSent[0].refresh, '0')
+}
+
+// ── 13. 국내/미국 소켓 배타성: 계좌당 세션이 1개라 동시에 둘 수 없다
+// (두 개를 열면 서로 R10001로 끊어 실시간이 잠깐만 들어온다)
+{
+  const excl = new KiwoomService() as any
+  excl.config = { host: 'https://mockapi.kiwoom.com', appkey: 'K', secretkey: 'S' }
+  excl.accessToken = { token: 't', expires_at: Date.now() + 3600_000 }
+
+  const ws = new KiwoomWebSocketService() as any
+  const events: string[] = []
+  ws.connect = async () => { events.push('connectKR') }
+  ws.isConnected = () => excl.activeSocketMarket === 'KR'
+  ws.connectUs = async () => { events.push('connectUS') }
+  ws.isUsConnected = () => excl.activeSocketMarket === 'US'
+  ws.disconnect = () => { events.push('disconnectKR') }
+  ws.disconnectUs = () => { events.push('disconnectUS') }
+  ws.registerRealTime = () => undefined
+  excl.webSocketService = ws
+
+  // 국내로 연결 → 미국 연결 시 국내를 닫아야 한다
+  await excl.connectWebSocket('KR')
+  check('국내 연결', events.includes('connectKR'), true)
+
+  events.length = 0
+  await excl.connectWebSocket('US')
+  check('미국 연결', events.includes('connectUS'), true)
+  check('미국 전환 시 국내 소켓 닫음', events.includes('disconnectKR'), true)
+
+  events.length = 0
+  await excl.connectWebSocket('KR')
+  check('국내 재전환', events.includes('connectKR'), true)
+  check('국내 전환 시 미국 소켓 닫음', events.includes('disconnectUS'), true)
+}
+
+console.log('키움 파싱 점검 통과 (차트·잔고·주문·순위·주문내역·요청한도·WS복구·검색50건·미국WS·소켓배타)')

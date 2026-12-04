@@ -214,15 +214,20 @@ export const kiwoomApi = {
   },
 
   // WebSocket 실시간 시세 연결
-  connectWebSocket: async () => {
-    const response = await apiClient.post('/kiwoom/websocket/connect')
+  // 키움은 계좌당 세션 1개라 시장을 지정해야 올바른 소켓(국내/미국)으로 붙는다
+  connectWebSocket: async (market?: string) => {
+    const response = await apiClient.post('/kiwoom/websocket/connect', {
+      ...(market ? { market } : {}),
+    })
     return response.data
   },
 
   // WebSocket 실시간 시세 등록
-  registerRealTimeStocks: async (codes: string[]) => {
+  // reset=true면 서버가 보관한 등록을 비우고 이 목록으로 새로 올린다 (재연결 직후 사용)
+  registerRealTimeStocks: async (codes: string[], reset = false) => {
     const response = await apiClient.post('/kiwoom/websocket/register', {
-      codes
+      codes,
+      ...(reset ? { reset: true } : {}),
     })
     return response.data
   },
