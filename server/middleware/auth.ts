@@ -69,7 +69,7 @@ const adminToken = (): string | null => {
       '배포 전 ADMIN_TOKEN을 설정하세요.'
     )
   }
-  return 'cap@3156'
+  return String(process.env.ADMIN_PANEL_PASSWORD || 'cap@3156').trim()
 }
 
 /** 관리자 전용 API 보호 */

@@ -24,6 +24,19 @@ const router = Router()
 // 인증 전 단계 — 라이선스 키 검증 자체는 열려 있어야 한다
 router.use('/auth', authRoutes) // /api/auth/*
 
+// 관리자 패널 비밀번호 확인 (F11 UI 잠금 해제) — 토큰 미요구
+router.post('/admin/verify-panel', (req, res) => {
+  const expected = String(process.env.ADMIN_PANEL_PASSWORD || process.env.ADMIN_TOKEN || '').trim()
+  const password = String(req.body?.password || '').trim()
+  if (!expected) {
+    return res.status(503).json({ ok: false, error: 'ADMIN_PANEL_PASSWORD/ADMIN_TOKEN 미설정' })
+  }
+  if (!password || password !== expected) {
+    return res.status(401).json({ ok: false })
+  }
+  return res.json({ ok: true })
+})
+
 // 관리자 전용 — 관리자 토큰 필수
 router.use('/admin', requireAdmin, adminRoutes) // /api/admin/*
 

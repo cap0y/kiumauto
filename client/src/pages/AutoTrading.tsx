@@ -993,7 +993,8 @@ const AutoTrading = () => {
   const [useLicenseKey, setUseLicenseKey] = useState<boolean>(true) // 라이선스 키 사용 여부
   const [adminCode, setAdminCode] = useState<string>('') // 관리자 코드 입력
   const [showAdminPanel, setShowAdminPanel] = useState<boolean>(false) // 관리자 패널 표시 여부
-  const [showAdminIcon, setShowAdminIcon] = useState<boolean>(false) // 관리자 아이콘 표시 여부 (F12로 토글)
+  const [showAdminIcon, setShowAdminIcon] = useState<boolean>(false) // 관리자 아이콘 표시 여부 (F11로 토글)
+  const [adminUnlocked, setAdminUnlocked] = useState<boolean>(false) // .env 비밀번호 검증 통과 여부
   const [adminValidDays, setAdminValidDays] = useState<number>(60) // 관리자 키 발급 유효기간
   const [adminIssuedBy, setAdminIssuedBy] = useState<string>('admin') // 관리자 발급자
   const [adminDescription, setAdminDescription] = useState<string>('') // 관리자 설명
@@ -8082,22 +8083,46 @@ const AutoTrading = () => {
     }
   }, [connected, selectedAccount, conditions.length]) // 의존성 배열 추가로 불필요한 로그 방지
 
-  // F12 키로 관리자 아이콘 표시/숨김 토글
+  // F11 키로 관리자 아이콘 표시/숨김 토글 (F12는 브라우저 개발자도구와 충돌)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // F12 키 감지
-      if (e.key === 'F12') {
-        e.preventDefault() // 기본 동작(개발자 도구 열기) 방지
+      if (e.key === 'F11') {
+        e.preventDefault()
+        e.stopPropagation()
         setShowAdminIcon(prev => !prev)
       }
     }
 
-    window.addEventListener('keydown', handleKeyDown)
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-    }
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => window.removeEventListener('keydown', handleKeyDown, true)
   }, [])
+
+  // 관리자 패널 비밀번호 검증 (.env ADMIN_PANEL_PASSWORD / ADMIN_TOKEN)
+  useEffect(() => {
+    const password = adminCode.trim()
+    if (!password) {
+      setAdminUnlocked(false)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch('/api/admin/verify-panel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        })
+        const data = await res.json().catch(() => ({ ok: false }))
+        if (!cancelled) setAdminUnlocked(!!data?.ok)
+      } catch {
+        if (!cancelled) setAdminUnlocked(false)
+      }
+    }, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [adminCode])
 
   // 표시 통화: 미국주식은 USD, 국내는 원
   const fmtMoney = (value: number | undefined | null) =>
@@ -13186,7 +13211,7 @@ const AutoTrading = () => {
                     fontSize: '14px'
                   }}
                 />
-                {/* 관리자 코드 아이콘 버튼 (F12로 표시/숨김) */}
+                {/* 관리자 코드 아이콘 버튼 (F11로 표시/숨김) */}
                 {showAdminIcon && (
                   <button
                     type="button"
@@ -13196,6 +13221,7 @@ const AutoTrading = () => {
                       } else {
                         setShowAdminPanel(false)
                         setAdminCode('')
+                        setAdminUnlocked(false)
                       }
                     }}
                     style={{
@@ -13212,7 +13238,7 @@ const AutoTrading = () => {
                       minWidth: '28px',
                       height: '28px'
                     }}
-                    title="관리자 코드 입력"
+                    title="관리자 코드 입력 (F11)"
                     onMouseEnter={(e) => {
                       e.currentTarget.style.opacity = '0.7'
                     }}
@@ -13247,13 +13273,14 @@ const AutoTrading = () => {
               {showAdminPanel && (
                 <div style={{ marginTop: '12px' }}>
                   <input
-                    type="text"
+                    type="password"
                     value={adminCode}
                     onChange={(e) => {
                       const value = e.target.value
                       setAdminCode(value)
                     }}
-                    placeholder="관리자 코드 입력"
+                    placeholder="관리자 비밀번호 (.env)"
+                    autoComplete="off"
                     style={{
                       width: '100%',
                       padding: '8px',
@@ -13265,8 +13292,8 @@ const AutoTrading = () => {
                     }}
                   />
                   
-                  {/* 관리자 패널 (아코디언) - cap@3156 입력 시 표시 */}
-                  {adminCode === 'cap@3156' && (
+                  {/* 관리자 패널 — .env ADMIN_PANEL_PASSWORD 검증 통과 시 표시 */}
+                  {adminUnlocked && (
                 <div 
                   style={{
                     marginTop: '12px',
