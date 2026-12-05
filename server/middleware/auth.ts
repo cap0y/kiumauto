@@ -47,9 +47,14 @@ const readHeader = (req: Request, name: string): string => {
  */
 const isProduction = () => process.env.NODE_ENV === 'production'
 
-const adminToken = (): string | null => {
-  const fromEnv = String(process.env.ADMIN_TOKEN || '').trim()
-  if (fromEnv) return fromEnv
+/** ADMIN_TOKEN (필수) + ADMIN_PANEL_PASSWORD(선택, UI 비번) */
+const adminSecrets = (): string[] => {
+  const tokens = [
+    String(process.env.ADMIN_TOKEN || '').trim(),
+    String(process.env.ADMIN_PANEL_PASSWORD || '').trim(),
+  ].filter(Boolean)
+
+  if (tokens.length > 0) return Array.from(new Set(tokens))
 
   if (isProduction()) {
     if (!(globalThis as any).__adminTokenMissingLogged) {
@@ -59,7 +64,7 @@ const adminToken = (): string | null => {
         'ADMIN_TOKEN 환경변수를 설정한 뒤 재시작하세요.'
       )
     }
-    return null
+    return []
   }
 
   if (!(globalThis as any).__adminTokenWarned) {
@@ -69,13 +74,13 @@ const adminToken = (): string | null => {
       '배포 전 ADMIN_TOKEN을 설정하세요.'
     )
   }
-  return String(process.env.ADMIN_PANEL_PASSWORD || 'cap@3156').trim()
+  return ['cap@3156']
 }
 
-/** 관리자 전용 API 보호 */
+/** 관리자 전용 API 보호 — ADMIN_TOKEN 또는 ADMIN_PANEL_PASSWORD 허용 */
 export const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
-  const expected = adminToken()
-  if (!expected) {
+  const expected = adminSecrets()
+  if (expected.length === 0) {
     return res.status(503).json({
       success: false,
       error: '관리자 기능이 비활성화되어 있습니다 (ADMIN_TOKEN 미설정)',
@@ -91,7 +96,7 @@ export const requireAdmin = (req: Request, res: Response, next: NextFunction) =>
       code: 'ADMIN_TOKEN_MISSING',
     })
   }
-  if (provided !== expected) {
+  if (!expected.includes(provided)) {
     return res.status(403).json({
       success: false,
       error: '관리자 토큰이 올바르지 않습니다',

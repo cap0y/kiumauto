@@ -234,23 +234,55 @@ export class KiwoomService {
   private async getAccessToken(): Promise<void> {
     if (!this.config) throw new Error('키움증권 API 설정이 없습니다')
 
+    const appkey = String(this.config.appkey || '').trim()
+    const secretkey = String(this.config.secretkey || '').trim()
+    const host = this.config.host
+
     try {
       const response = await axios.post(
-        `${this.config.host}/oauth2/token`,
+        `${host}/oauth2/token`,
         {
           grant_type: 'client_credentials',
-          appkey: this.config.appkey.trim(),
-          secretkey: this.config.secretkey.trim(),
+          appkey,
+          secretkey,
         },
-        { headers: { 'Content-Type': 'application/json;charset=UTF-8' } }
+        {
+          headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+          timeout: 15000,
+          validateStatus: () => true, // 키움은 오류도 200/본문 return_code로 주는 경우가 있다
+        }
       )
 
-      if (!response.data?.token) {
-        throw new Error(response.data?.return_msg || '토큰 발급 실패: 응답에 token 없음')
+      const data = response.data && typeof response.data === 'object' ? response.data : {}
+      const returnCode = data.return_code
+      const returnMsg = String(data.return_msg || data.message || data.error_description || '').trim()
+      const token = String(data.token || data.access_token || '').trim()
+
+      if (!token || (returnCode !== undefined && Number(returnCode) !== 0)) {
+        console.error('[토큰 발급 실패]', {
+          host,
+          status: response.status,
+          return_code: returnCode,
+          return_msg: returnMsg,
+          body: typeof response.data === 'string' ? String(response.data).slice(0, 300) : data,
+          appkeyPrefix: appkey.slice(0, 4),
+          isMock: host.includes('mockapi'),
+        })
+        const hint =
+          Number(returnCode) === 8031
+            ? ' (실전/모의 키·서버 불일치 — 모의키면 모의투자, 실전키면 실전투자 선택)'
+            : Number(returnCode) === 8010
+              ? ' (등록 IP와 현재 PC 공인 IP가 다름 — 키움 개발자센터에서 IP 재등록)'
+              : Number(returnCode) === 8020
+                ? ' (appkey/secretkey 누락 또는 오타)'
+                : ''
+        throw new Error(
+          (returnMsg || `응답에 token 없음 (HTTP ${response.status})`) + hint
+        )
       }
 
       // expires_dt: YYYYMMDDHHmmss
-      const expiresDt = String(response.data.expires_dt || '')
+      const expiresDt = String(data.expires_dt || '')
       const expiresAt = expiresDt.length >= 14
         ? new Date(
             Number(expiresDt.slice(0, 4)),
@@ -262,12 +294,17 @@ export class KiwoomService {
           ).getTime()
         : Date.now() + 12 * 60 * 60 * 1000
 
-      this.accessToken = { token: response.data.token, expires_at: expiresAt }
+      this.accessToken = { token, expires_at: expiresAt }
       console.log('키움증권 접근토큰 발급 성공 (만료:', new Date(expiresAt).toLocaleString(), ')')
     } catch (error: any) {
-      const detail = error.response?.data?.return_msg || error.response?.data?.error_description || error.message
+      const detail =
+        error.response?.data?.return_msg ||
+        error.response?.data?.error_description ||
+        error.message
       console.error('접근토큰 발급 오류:', detail)
-      throw new Error(`토큰 발급 실패: ${detail}`)
+      // 이미 "토큰 발급 실패:" 접두사가 있으면 중복 붙이지 않는다
+      const msg = String(detail || '알 수 없는 오류')
+      throw new Error(msg.startsWith('토큰 발급 실패') ? msg : `토큰 발급 실패: ${msg}`)
     }
   }
 
